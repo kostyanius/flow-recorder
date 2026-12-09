@@ -1,0 +1,14 @@
+{
+  "name": "flow-recorder",
+  "version": "0.1.0",
+  "description": "24/7 recorder of Hyperliquid trade.xyz trades for MyTerminal: the big trade bubbles have their history at once",
+  "type": "module",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": { "node": ">=22" },
+  "license": "UNLICENSED",
+  "private": true
+}

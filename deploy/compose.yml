@@ -1,0 +1,35 @@
+# On the host: the recorder + Caddy in front of it (HTTPS with a Let's Encrypt certificate, automatic).
+# DOMAIN: a name pointing at the host's static IP - your own, or <ip-with-dashes>.sslip.io without one
+#   (e.g. 13-48-1-2.sslip.io for 13.48.1.2)
+# TOKEN: a long random string, the same one goes into MyTerminal's settings
+#
+#   cd /opt/flow-recorder && DOMAIN=... TOKEN=... docker compose up -d
+services:
+  recorder:
+    image: ghcr.io/kostyanius/flow-recorder:latest
+    restart: unless-stopped
+    environment:
+      TOKEN: ${TOKEN:?set TOKEN}
+      KEEP_HOURS: ${KEEP_HOURS:-48}
+      # COINS: xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on: [recorder]
+
+volumes:
+  caddy_data:

@@ -1,0 +1,7 @@
+.git
+.github
+data
+tests
+deploy
+terraform
+*.md
