@@ -130,7 +130,7 @@ export class Recorder extends DurableObject {
   // the minute's state to New Relic; never breaks the recorder
   async sendNr(now) {
     const key = (this.env.NR_LICENSE_KEY || '').trim();
-    if (!key) return;
+    if (!key) { this.st.nr = 'no NR_LICENSE_KEY'; return; }
     const region = (this.env.NR_REGION || '').trim().toUpperCase() || (key.toLowerCase().startsWith('eu') ? 'EU' : 'US');
     const host = region === 'EU' ? 'insights-collector.eu01.nr-data.net' : 'insights-collector.newrelic.com';
     const quiet = this.st.lastMsg ? Math.round((now - this.st.lastMsg) / 1000) : -1;
@@ -144,8 +144,10 @@ export class Recorder extends DurableObject {
     }
     try {
       const r = await fetch(`https://${host}/v1/accounts/events`, { method: 'POST', headers: { 'content-type': 'application/json', 'Api-Key': key }, body: JSON.stringify(events) });
+      this.st.nr = `${new Date(now).toISOString()} ${region} HTTP ${r.status}${r.ok ? '' : ' ' + (await r.text()).slice(0, 200)}`;
       if (!r.ok) console.log(JSON.stringify({ level: 'warn', msg: `New Relic HTTP ${r.status}` }));
     } catch (e) {
+      this.st.nr = `${new Date(now).toISOString()} ${e.message}`;
       console.log(JSON.stringify({ level: 'warn', msg: 'New Relic: ' + e.message }));
     }
   }
@@ -160,7 +162,7 @@ export class Recorder extends DurableObject {
       const quiet = this.st.lastMsg ? Date.now() - this.st.lastMsg : null;
       const rows = [...this.sql.exec('SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin')];
       const ok = quiet != null && quiet < 5 * 60e3;
-      return json({ ok, socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
+      return json({ ok, socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
     if (u.pathname === '/trades') {
       const coin = u.searchParams.get('coin') || '';

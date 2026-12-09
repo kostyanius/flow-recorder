@@ -67,7 +67,7 @@ test('recorder: subscribes, writes once per tick without duplicates, serves trad
   assert.equal(ctx.db.prepare('SELECT SUM(n) AS n FROM chunks').get().n, 3);
   // New Relic: one status event + one per coin, to the EU collector
   let posted = null;
-  globalThis.fetch = async (url, o) => { posted = { url, body: JSON.parse(o.body), key: o.headers['Api-Key'] }; return { ok: true, status: 202 }; };
+  globalThis.fetch = async (url, o) => { posted = { url, body: JSON.parse(o.body), key: o.headers['Api-Key'] }; return { ok: true, status: 202, text: async () => '' }; };
   r2.env.NR_LICENSE_KEY = 'eu01xxNRAL'; r2.env.NR_REGION = 'EU';
   await r2.sendNr(Date.now());
   assert.equal(posted.url, 'https://insights-collector.eu01.nr-data.net/v1/accounts/events');
