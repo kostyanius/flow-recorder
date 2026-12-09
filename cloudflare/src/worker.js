@@ -9,6 +9,10 @@
 // Free plan budget per day: duration 128 MB x 86 400 s = 10 800 GB-s of 13 000; rows written ~6 000 (trades) +
 // ~2 900 (alarms) + ~6 000 (old rows out) of 100 000; requests ~4 600 of 100 000.
 //
+// New Relic (optional): secret NR_LICENSE_KEY (Ingest - License), var NR_REGION = EU / US. Once a minute an event
+// "FlowRecorder" (ok, socket, uptime) and one "FlowRecorderCoin" per coin (trades of that minute, seconds since the
+// last one): uptime dashboards, and alerts (to Discord) on ok = false or on no events at all.
+//
 //   GET /health                                -> {ok, socket, coins, rows}            (no token)
 //   GET /coins                                 -> ["xyz:GOLD", ...]                    (token)
 //   GET /trades?coin=xyz:GOLD&from=ms[&to=ms]  -> text/csv lines "t,px,sz,b", oldest first, at most 48 h (token)
@@ -40,6 +44,8 @@ export class Recorder extends DurableObject {
     this.seen = new Map();      // coin -> recent trade ids (Hyperliquid repeats the last trades on every subscribe)
     this.st = { connects: 0, lastMsg: 0, lastOpen: 0, lastError: '', alarms: 0, started: Date.now(), perCoin: {} };
     this.lastPrune = 0;
+    this.lastNr = 0;
+    this.nrPrev = {};     // coin -> trades counted at the last New Relic event
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec('CREATE TABLE IF NOT EXISTS chunks (coin TEXT NOT NULL, t0 INTEGER NOT NULL, t1 INTEGER NOT NULL, n INTEGER NOT NULL, data TEXT NOT NULL)');
       this.sql.exec('CREATE INDEX IF NOT EXISTS chunks_coin_t ON chunks (coin, t1)');
@@ -114,9 +120,33 @@ export class Recorder extends DurableObject {
       this.flush();
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else { try { this.ws.send('{"method":"ping"}'); } catch { this.connect(); } }
+      if (now - this.lastNr >= 55e3) { this.lastNr = now; this.ctx.waitUntil(this.sendNr(now)); }
       if (now - this.lastPrune > 3600e3) { this.sql.exec('DELETE FROM chunks WHERE t1 < ?', now - this.keepMs); this.lastPrune = now; }
     } finally {
       await this.ctx.storage.setAlarm(now + TICK_MS);
+    }
+  }
+
+  // the minute's state to New Relic; never breaks the recorder
+  async sendNr(now) {
+    const key = (this.env.NR_LICENSE_KEY || '').trim();
+    if (!key) return;
+    const region = (this.env.NR_REGION || '').trim().toUpperCase() || (key.toLowerCase().startsWith('eu') ? 'EU' : 'US');
+    const host = region === 'EU' ? 'insights-collector.eu01.nr-data.net' : 'insights-collector.newrelic.com';
+    const quiet = this.st.lastMsg ? Math.round((now - this.st.lastMsg) / 1000) : -1;
+    const ts = Math.floor(now / 1000);
+    const events = [{ eventType: 'FlowRecorder', timestamp: ts, ok: quiet >= 0 && quiet < 300 ? 1 : 0, open: this.ws ? 1 : 0, connects: this.st.connects, quietSec: quiet, upSec: Math.round((now - this.st.started) / 1000), alarms: this.st.alarms, lastError: this.st.lastError || '' }];
+    for (const coin of this.coins) {
+      const pc = this.st.perCoin[coin] || { trades: 0, last: 0 };
+      const d = pc.trades - (this.nrPrev[coin] || 0);
+      this.nrPrev[coin] = pc.trades;
+      events.push({ eventType: 'FlowRecorderCoin', timestamp: ts, coin, trades: Math.max(0, d), lastTradeSec: pc.last ? Math.round((now - pc.last) / 1000) : -1 });
+    }
+    try {
+      const r = await fetch(`https://${host}/v1/accounts/events`, { method: 'POST', headers: { 'content-type': 'application/json', 'Api-Key': key }, body: JSON.stringify(events) });
+      if (!r.ok) console.log(JSON.stringify({ level: 'warn', msg: `New Relic HTTP ${r.status}` }));
+    } catch (e) {
+      console.log(JSON.stringify({ level: 'warn', msg: 'New Relic: ' + e.message }));
     }
   }
 

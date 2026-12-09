@@ -65,6 +65,14 @@ test('recorder: subscribes, writes once per tick without duplicates, serves trad
   ws2.emit({ channel: 'trades', data: [tr(2, 3757.2), tr(3, 3757.3)] });
   await r2.alarm();
   assert.equal(ctx.db.prepare('SELECT SUM(n) AS n FROM chunks').get().n, 3);
+  // New Relic: one status event + one per coin, to the EU collector
+  let posted = null;
+  globalThis.fetch = async (url, o) => { posted = { url, body: JSON.parse(o.body), key: o.headers['Api-Key'] }; return { ok: true, status: 202 }; };
+  r2.env.NR_LICENSE_KEY = 'eu01xxNRAL'; r2.env.NR_REGION = 'EU';
+  await r2.sendNr(Date.now());
+  assert.equal(posted.url, 'https://insights-collector.eu01.nr-data.net/v1/accounts/events');
+  assert.deepEqual(posted.body.map(e => e.eventType), ['FlowRecorder', 'FlowRecorderCoin']);
+  assert.equal(posted.body[0].ok, 1); assert.equal(posted.body[1].trades, 2);
   // the worker in front: the token
   const env2 = { ...env, REC: { idFromName: () => 'x', get: () => ({ fetch: (u) => r2.fetch(new Request(u)) }) } };
   assert.equal((await worker.fetch(new Request('https://w/trades?coin=xyz:GOLD'), env2)).status, 401);

@@ -11,6 +11,7 @@ preview_urls = false
 [vars]
 COINS = "xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500"
 KEEP_HOURS = "48"
+NR_REGION = "EU"            # New Relic: npx wrangler secret put NR_LICENSE_KEY (optional)
 
 [[durable_objects.bindings]]
 name = "REC"

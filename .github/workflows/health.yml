@@ -1,5 +1,7 @@
 name: health
-# Looks at the Cloudflare recorder every hour: fails (and GitHub emails) when /health is not ok.
+# Looks at the Cloudflare recorder from outside every hour: fails (and GitHub emails) when /health is not ok.
+# With the repo secret NR_LICENSE_KEY (and variable NR_REGION, default EU) it also sends a New Relic event
+# "FlowRecorderCheck" (up 1/0, HTTP status, latency).
 on:
   schedule:
     - cron: "17 * * * *"
@@ -10,7 +12,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: /health
+        env:
+          NR_LICENSE_KEY: ${{ secrets.NR_LICENSE_KEY }}
+          NR_REGION: ${{ vars.NR_REGION }}
         run: |
-          body=$(curl -s -m 20 https://flow-recorder.kostyanius.workers.dev/health || true)
-          echo "$body" | jq . || echo "$body"
-          echo "$body" | jq -e '.ok == true' >/dev/null
+          out=$(curl -s -m 20 -o body.json -w '%{http_code} %{time_total}' https://flow-recorder.kostyanius.workers.dev/health || echo "000 0")
+          code=${out% *}; secs=${out#* }
+          jq . body.json 2>/dev/null || cat body.json 2>/dev/null || true
+          up=0; jq -e '.ok == true' body.json >/dev/null 2>&1 && up=1
+          if [ -n "$NR_LICENSE_KEY" ]; then
+            region=${NR_REGION:-EU}
+            host=insights-collector.eu01.nr-data.net; [ "${region^^}" = "US" ] && host=insights-collector.newrelic.com
+            curl -s -m 20 -X POST "https://$host/v1/accounts/events" -H "Api-Key: $NR_LICENSE_KEY" -H 'Content-Type: application/json' \
+              -d "[{\"eventType\":\"FlowRecorderCheck\",\"up\":$up,\"httpStatus\":$code,\"latencyMs\":$(awk "BEGIN{print int($secs*1000)}")}]" || true
+            echo
+          fi
+          [ "$up" = 1 ]
