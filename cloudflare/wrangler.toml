@@ -6,6 +6,7 @@ name = "flow-recorder"
 main = "src/worker.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
+preview_urls = false
 
 [vars]
 COINS = "xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500"
@@ -21,7 +22,7 @@ tag = "v1"
 new_sqlite_classes = ["Recorder"]
 
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["* * * * *"]
 
 [observability]
 enabled = true

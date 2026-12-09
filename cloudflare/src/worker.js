@@ -4,10 +4,10 @@
 //
 // Alive 24/7: an open outbound websocket keeps a Durable Object in memory (each for up to 15 min at a time), and an
 // alarm every 30 s keeps it running, sends the ping Hyperliquid wants, writes the minute's trades and reconnects a
-// socket that went quiet. The cron (every 5 min) wakes the object again if Cloudflare restarted it (a deploy).
+// socket that went quiet. The cron (every minute) wakes the object again if Cloudflare restarted it (a deploy).
 //
 // Free plan budget per day: duration 128 MB x 86 400 s = 10 800 GB-s of 13 000; rows written ~6 000 (trades) +
-// ~2 900 (alarms) + ~6 000 (old rows out) of 100 000; requests ~3 200 of 100 000.
+// ~2 900 (alarms) + ~6 000 (old rows out) of 100 000; requests ~4 600 of 100 000.
 //
 //   GET /health                                -> {ok, socket, coins, rows}            (no token)
 //   GET /coins                                 -> ["xyz:GOLD", ...]                    (token)
@@ -162,7 +162,7 @@ export default {
     if (u.pathname === '/trades') return rec(env).fetch('https://rec/trades' + u.search);
     return json({ error: 'not found' }, 404);
   },
-  // every 5 min: wake the recorder up if it was restarted (its alarm keeps it going from there)
+  // every minute: wake the recorder up if it was restarted (its alarm keeps it going from there)
   async scheduled(_ev, env, ctx) {
     ctx.waitUntil(rec(env).fetch('https://rec/kick'));
   },

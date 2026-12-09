@@ -25,7 +25,7 @@ TOKEN is still set once with `wrangler secret put`.
 How it stays alive:
 - **Outbound websocket.** An open outbound websocket keeps the Durable Object in memory, each time for up to 15 min.
 - **Alarm every 30 s.** It keeps the object running, sends the ping Hyperliquid wants, writes the trades, and reconnects a socket that is quiet for 90 s.
-- **Cron every 5 min.** It wakes the object if Cloudflare restarted it (a deploy). A gap of up to a minute is possible then; the trades Hyperliquid sends again on the new subscribe close part of it.
+- **Cron every minute.** It wakes the object if Cloudflare restarted it (a deploy). A gap of up to a minute is possible then; the trades Hyperliquid sends again on the new subscribe close part of it.
 - **Watch `/health`.** `quietSec` should stay under ~10 and `connects` should not run away.
 
 ## HTTP
