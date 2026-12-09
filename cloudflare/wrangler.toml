@@ -1,0 +1,27 @@
+# flow-recorder on Cloudflare Workers (Free plan): Worker + one SQLite Durable Object.
+#   npx wrangler login              (once)
+#   npx wrangler secret put TOKEN   (once: a long random string, the same one goes into MyTerminal)
+#   npx wrangler deploy
+name = "flow-recorder"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+COINS = "xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500"
+KEEP_HOURS = "48"
+
+[[durable_objects.bindings]]
+name = "REC"
+class_name = "Recorder"
+
+# the Free plan takes only SQLite-backed Durable Objects
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Recorder"]
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[observability]
+enabled = true

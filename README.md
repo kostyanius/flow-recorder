@@ -3,11 +3,30 @@
 Records Hyperliquid trade.xyz trades (gold, silver, US100, US500) 24/7 and serves them to MyTerminal. The venue
 has no trade history API, so without this the big trade bubbles only start when the app opens.
 
-- **Node 22**, no npm dependencies.
-- **One websocket** for all coins. It reconnects on close and also when it goes quiet for 2 min (a dead socket that never closed).
-- **Hourly CSV files** per coin in `/data/<coin>/YYYYMMDDHH.csv`, lines `t,px,sz,b,tid`. Kept 48 h.
-- **No duplicates.** Hyperliquid sends the last trades again on every subscribe; trade ids already on disk are skipped, also after a restart.
-- **Logs** are JSON lines on stdout.
+There are two ways to run it, with the same HTTP API:
+
+- **`cloudflare/` - the main one, free.** A Worker in front checks the token. One Durable Object (SQLite) holds the websocket and keeps one row per coin per half minute. It fits the Workers Free plan; see the numbers at the top of `cloudflare/src/worker.js`.
+- **`src/` + `Dockerfile` - the fallback.** Node 22 for any host (Lightsail, Fly.io), writing hourly CSV files.
+
+## Cloudflare
+
+```sh
+cd cloudflare
+npx wrangler login
+npx wrangler secret put TOKEN      # a long random string; the same one goes into MyTerminal
+npx wrangler deploy                # -> https://flow-recorder.<your-subdomain>.workers.dev
+curl https://flow-recorder.<your-subdomain>.workers.dev/health
+```
+
+Or let GitHub deploy it: add the repo secrets `CLOUDFLARE_API_TOKEN` (template "Edit Cloudflare Workers") and
+`CLOUDFLARE_ACCOUNT_ID`. Then every push to `main` that touches `cloudflare/` deploys (`.github/workflows/worker.yml`).
+TOKEN is still set once with `wrangler secret put`.
+
+How it stays alive:
+- **Outbound websocket.** An open outbound websocket keeps the Durable Object in memory, each time for up to 15 min.
+- **Alarm every 30 s.** It keeps the object running, sends the ping Hyperliquid wants, writes the trades, and reconnects a socket that is quiet for 90 s.
+- **Cron every 5 min.** It wakes the object if Cloudflare restarted it (a deploy). A gap of up to a minute is possible then; the trades Hyperliquid sends again on the new subscribe close part of it.
+- **Watch `/health`.** `quietSec` should stay under ~10 and `connects` should not run away.
 
 ## HTTP
 
@@ -29,7 +48,7 @@ The token goes in `Authorization: Bearer <TOKEN>`, or `?token=` for a quick look
 | `PORT` | `8080` | |
 | `TOKEN` | empty (open) | always set it on a public host |
 
-## Run
+## Docker (fallback)
 
 ```sh
 npm test
@@ -43,7 +62,9 @@ The image is built and pushed by `.github/workflows/image.yml` on every push to 
 
 On the host, `deploy/compose.yml` runs the recorder with Caddy in front (HTTPS, Let's Encrypt). See the comments in it.
 
-## Host (Lightsail) - `terraform/` is yours to write
+## The Docker version on a host (Lightsail) - `terraform/` is yours to write
+
+Not needed while the Cloudflare one runs: the Lightsail host is for MT5 (`server/mt-relay` in my-trading-terminal).
 
 What it needs:
 
