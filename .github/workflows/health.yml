@@ -1,0 +1,16 @@
+name: health
+# Looks at the Cloudflare recorder every hour: fails (and GitHub emails) when /health is not ok.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: /health
+        run: |
+          body=$(curl -s -m 20 https://flow-recorder.kostyanius.workers.dev/health || true)
+          echo "$body" | jq . || echo "$body"
+          echo "$body" | jq -e '.ok == true' >/dev/null
