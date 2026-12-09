@@ -38,7 +38,7 @@ export class Recorder extends DurableObject {
     this.ws = null;
     this.buf = new Map();       // coin -> trades not written yet
     this.seen = new Map();      // coin -> recent trade ids (Hyperliquid repeats the last trades on every subscribe)
-    this.st = { connects: 0, lastMsg: 0, lastOpen: 0, perCoin: {} };
+    this.st = { connects: 0, lastMsg: 0, lastOpen: 0, lastError: '', alarms: 0, started: Date.now(), perCoin: {} };
     this.lastPrune = 0;
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec('CREATE TABLE IF NOT EXISTS chunks (coin TEXT NOT NULL, t0 INTEGER NOT NULL, t1 INTEGER NOT NULL, n INTEGER NOT NULL, data TEXT NOT NULL)');
@@ -66,10 +66,11 @@ export class Recorder extends DurableObject {
         ws.accept();
         this.ws = ws; this.st.connects++; this.st.lastMsg = Date.now();
         ws.addEventListener('message', (ev) => this.onMessage(ev.data));
-        ws.addEventListener('close', () => { if (this.ws === ws) this.ws = null; });
-        ws.addEventListener('error', () => { if (this.ws === ws) this.ws = null; });
+        ws.addEventListener('close', (ev) => { this.st.lastError = `${new Date().toISOString()} closed ${ev.code} ${ev.reason || ''}`; if (this.ws === ws) this.ws = null; });
+        ws.addEventListener('error', (ev) => { this.st.lastError = `${new Date().toISOString()} error ${ev.message || ''}`; if (this.ws === ws) this.ws = null; });
         for (const coin of this.coins) ws.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'trades', coin } }));
       } catch (e) {
+        this.st.lastError = `${new Date().toISOString()} ${e.message}`;
         console.log(JSON.stringify({ level: 'warn', msg: 'connect: ' + e.message }));
       }
     })());
@@ -108,6 +109,7 @@ export class Recorder extends DurableObject {
 
   async alarm() {
     const now = Date.now();
+    this.st.alarms++;
     try {
       this.flush();
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
@@ -128,7 +130,7 @@ export class Recorder extends DurableObject {
       const quiet = this.st.lastMsg ? Date.now() - this.st.lastMsg : null;
       const rows = [...this.sql.exec('SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin')];
       const ok = quiet != null && quiet < 5 * 60e3;
-      return json({ ok, socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null }, coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
+      return json({ ok, socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
     if (u.pathname === '/trades') {
       const coin = u.searchParams.get('coin') || '';
