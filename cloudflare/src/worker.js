@@ -191,7 +191,10 @@ export default {
     if (u.pathname === '/health') return rec(env).fetch('https://rec/health');
     const h = req.headers.get('authorization') || '';
     const got = h.startsWith('Bearer ') ? h.slice(7) : (u.searchParams.get('token') || '');
-    if (!sameToken(got.trim(), String(env.TOKEN || '').trim())) return json({ error: 'token' }, 401);   // trimmed: a pasted secret often ends in a newline
+    const want = String(env.TOKEN || '').trim();
+    if (!want) return json({ error: 'token', why: 'TOKEN is not set on this worker (npx wrangler secret put TOKEN)' }, 401);
+    if (!got) return json({ error: 'token', why: 'no token in the request' }, 401);
+    if (!sameToken(got.trim(), want)) return json({ error: 'token', why: `the token does not match (got ${got.trim().length} chars, the worker has ${want.length})` }, 401);   // trimmed: a pasted secret often ends in a newline
     if (u.pathname === '/coins') return json(splitCoins(env.COINS));
     if (u.pathname === '/trades') return rec(env).fetch('https://rec/trades' + u.search);
     return json({ error: 'not found' }, 404);
