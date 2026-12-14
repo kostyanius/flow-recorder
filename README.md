@@ -42,7 +42,7 @@ The token goes in `Authorization: Bearer <TOKEN>`, or `?token=` for a quick look
 
 | Var | Default | |
 |---|---|---|
-| `COINS` | `xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500` | trade.xyz coin names |
+| `COINS` | `xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500,BTC,ETH` | trade.xyz coin names; BTC / ETH are Hyperliquid's own perps |
 | `DATA_DIR` | `/data` | |
 | `KEEP_HOURS` | `48` | |
 | `PORT` | `8080` | |

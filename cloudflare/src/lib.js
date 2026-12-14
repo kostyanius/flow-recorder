@@ -1,5 +1,5 @@
 // Plain helpers of the Cloudflare recorder (no Workers APIs: tested with node --test).
-export const DEFAULT_COINS = 'xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500';
+export const DEFAULT_COINS = 'xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500,BTC,ETH';
 export const splitCoins = (s) => String(s || DEFAULT_COINS).split(',').map(x => x.trim()).filter(Boolean);
 
 export const tradeOf = (x) => ({ t: Number(x.time), px: Number(x.px), sz: Number(x.sz), buy: x.side === 'B', tid: x.tid != null ? String(x.tid) : (x.hash || '') });

@@ -9,7 +9,7 @@ workers_dev = true
 preview_urls = false
 
 [vars]
-COINS = "xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500"
+COINS = "xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500,BTC,ETH"
 KEEP_HOURS = "48"
 NR_REGION = "EU"            # New Relic: npx wrangler secret put NR_LICENSE_KEY (optional)
 

@@ -2,7 +2,7 @@
 // their history at once (the venue itself has no trade history API).
 //
 // env:
-//   COINS       comma list, default xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500
+//   COINS       comma list, default xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500,BTC,ETH (BTC / ETH: Hyperliquid's own perps)
 //   DATA_DIR    where the hourly CSV files go, default /data
 //   KEEP_HOURS  how long they are kept, default 48
 //   PORT        default 8080
@@ -13,7 +13,7 @@ import { createServer } from './server.js';
 
 const VERSION = '0.1.0';
 const env = process.env;
-const coins = (env.COINS || 'xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500').split(',').map(s => s.trim()).filter(Boolean);
+const coins = (env.COINS || 'xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500,BTC,ETH').split(',').map(s => s.trim()).filter(Boolean);
 const dir = env.DATA_DIR || '/data', keepHours = Number(env.KEEP_HOURS) || 48, port = Number(env.PORT) || 8080, token = env.TOKEN || '';
 
 // one JSON line per event: docker logs / CloudWatch / New Relic read it as it is

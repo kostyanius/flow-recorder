@@ -33,7 +33,7 @@ test('chunks', () => {
   assert.equal(c.t0, T0); assert.equal(c.t1, T0 + 5); assert.equal(c.n, 2);
   assert.deepEqual(parseChunk(c.data).map(x => x.tid), ['b', 'a']);
   assert.equal(csvOf(parseChunk(c.data)), `${T0 + 5},2,1,0\n${T0},1,1,1`);
-  assert.deepEqual(splitCoins(''), ['xyz:GOLD', 'xyz:SILVER', 'xyz:XYZ100', 'xyz:SP500']);
+  assert.deepEqual(splitCoins(''), ['xyz:GOLD', 'xyz:SILVER', 'xyz:XYZ100', 'xyz:SP500', 'BTC', 'ETH']);
 });
 
 test('recorder: subscribes, writes once per tick without duplicates, serves trades, survives a restart', async () => {
