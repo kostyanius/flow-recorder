@@ -125,7 +125,7 @@ test('recorder: Spicytrade live flow - sign-in through it, looks, buckets served
     assert.equal(lf.bd.length, 1);   // the second way kept beside
     assert.ok(Math.abs(lf.b[0].cb - 10 * 1.1 * 100) < 1e-6);
     assert.equal(new Date(lf.b[0].t * 1000).toISOString().slice(11, 16), '15:00');
-    assert.equal(r.sps.last.SPY, Date.parse('2026-12-21T15:00:05Z'));   // SPY only at the first round
+    assert.equal(r.sps.last.SPY, Date.parse('2026-12-21T15:00:05Z'));   // SPY (not watched): every 30 s, not at 10 s
     assert.equal(await ctx.storage.getAlarm(), now + 10e3);              // the session: every 10 s
     const h = await (await r.fetch(new Request('https://rec/health'))).json();
     assert.equal(h.spicy.signedIn, true); assert.deepEqual(h.spicy.watched, ['QQQ']);

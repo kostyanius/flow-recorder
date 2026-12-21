@@ -14,7 +14,7 @@
 // last one): uptime dashboards, and alerts (to Discord) on ok = false or on no events at all.
 //
 // Live options flow (Spicytrade, tastytrade's option volumes and quotes): in the US session the recorder looks every
-// 10 s at the ETFs an app asked for in the last 2 min (QQQ, SPY, DIA, GLD; the others every minute), as MyTerminal did
+// 10 s at the ETFs an app asked for in the last 2 min (QQQ, SPY, DIA, GLD; the others every 30 s), as MyTerminal did
 // itself - but around the clock, so every device gets the same line from the open, the phone asleep or not. It signs
 // in to Spicytrade once on its own (its own token: one token shared with an app would be rotated away by the other).
 //
@@ -32,7 +32,7 @@ import { createSpicy, createLiveFlow } from './spicy.js';   // the same file as 
 
 const HL_WS = 'https://api.hyperliquid.xyz/ws';
 const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3;
-const SP_FAST = 10e3, SP_SLOW = 60e3, SP_WATCH = 120e3, LF_KEEP = 8 * 86400e3;
+const SP_FAST = 10e3, SP_SLOW = 30e3, SP_WATCH = 120e3, LF_KEEP = 8 * 86400e3;
 
 const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization', 'cache-control': 'no-store' };
 const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', ...cors } });
@@ -155,7 +155,7 @@ export class Recorder extends DurableObject {
     }
   }
 
-  // one round of the live flow: the ETFs due now (watched by an app: every 10 s, the rest every minute); a failure
+  // one round of the live flow: the ETFs due now (watched by an app: every 10 s, the rest every 30 s); a failure
   // (429 too many requests or any other) doubles the pause for 5 min, a minute at most
   async spRound(now) {
     const S = this.sps;
