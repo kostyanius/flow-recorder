@@ -13,15 +13,26 @@
 // "FlowRecorder" (ok, socket, uptime) and one "FlowRecorderCoin" per coin (trades of that minute, seconds since the
 // last one): uptime dashboards, and alerts (to Discord) on ok = false or on no events at all.
 //
-//   GET /health                                -> {ok, socket, coins, rows}            (no token)
+// Live options flow (Spicytrade, tastytrade's option volumes and quotes): in the US session the recorder looks every
+// 10 s at the ETFs an app asked for in the last 2 min (QQQ, SPY, DIA, GLD; the others every minute), as MyTerminal did
+// itself - but around the clock, so every device gets the same line from the open, the phone asleep or not. It signs
+// in to Spicytrade once on its own (its own token: one token shared with an app would be rotated away by the other).
+//
+//   GET /health                                -> {ok, socket, coins, rows, spicy}     (no token)
 //   GET /coins                                 -> ["xyz:GOLD", ...]                    (token)
 //   GET /trades?coin=xyz:GOLD&from=ms[&to=ms]  -> text/csv lines "t,px,sz,b", oldest first, at most 48 h (token)
+//   GET /liveflow?und=QQQ[&from=ms]            -> {signedIn, err, at, b: [{t, cb, cs, pb, ps}]} 1-min buckets  (token)
+//   GET /spicy/login?redirect=<app address>    -> {url}: open it, sign in, the app gets the code back      (token)
+//   GET /spicy/finish?u=<the address it came back to>  -> {ok}                                    (token)
+//   GET /spicy/out                             -> {ok}                                                 (token)
 // Token: "Authorization: Bearer <TOKEN>" or ?token= (wrangler secret put TOKEN).
 import { DurableObject } from 'cloudflare:workers';
-import { parseChunk, chunkOf, tradeOf, csvOf, splitCoins } from './lib.js';
+import { parseChunk, chunkOf, tradeOf, csvOf, splitCoins, nyDayOf, usSession, nyDayStart } from './lib.js';
+import { createSpicy, createLiveFlow } from './spicy.js';   // the same file as MyTerminal's www/js/spicy.js
 
 const HL_WS = 'https://api.hyperliquid.xyz/ws';
 const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3;
+const SP_FAST = 10e3, SP_SLOW = 60e3, SP_WATCH = 120e3, LF_KEEP = 8 * 86400e3;
 
 const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization', 'cache-control': 'no-store' };
 const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', ...cors } });
@@ -46,6 +57,14 @@ export class Recorder extends DurableObject {
     this.lastPrune = 0;
     this.lastNr = 0;
     this.nrPrev = {};     // coin -> trades counted at the last New Relic event
+    this.lastFlush = 0;
+    // Spicytrade: its sign-in kept in the kv table; the live flow's state in memory (a restart: the first look only
+    // takes a starting point)
+    this.spCfg = { spicy: {} };
+    this.sp = createSpicy({ getCfg: () => this.spCfg, saveCfg: async () => { this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', 'spicy', JSON.stringify(this.spCfg.spicy || {})); }, fetchFn: (u, o) => fetch(u, o), toolOrigin: null });
+    this.lf = createLiveFlow(this.sp, nyDayOf);
+    this.unds = String(env.UNDS || 'QQQ,SPY,DIA,GLD').split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
+    this.sps = { busy: false, last: {}, watch: {}, mult: 1, slowTill: 0, err: '', lastOk: 0, polls: 0, fails: 0, nrPolls: 0, nrFails: 0 };
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec('CREATE TABLE IF NOT EXISTS chunks (coin TEXT NOT NULL, t0 INTEGER NOT NULL, t1 INTEGER NOT NULL, n INTEGER NOT NULL, data TEXT NOT NULL)');
       this.sql.exec('CREATE INDEX IF NOT EXISTS chunks_coin_t ON chunks (coin, t1)');
@@ -56,6 +75,10 @@ export class Recorder extends DurableObject {
         if (!s) this.seen.set(r.coin, s = new Set());
         for (const x of parseChunk(r.data)) if (x.tid) s.add(x.tid);
       }
+      this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+      this.sql.exec('CREATE TABLE IF NOT EXISTS lflow (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
+      const kv = [...this.sql.exec("SELECT v FROM kv WHERE k = 'spicy'")][0];
+      try { this.spCfg.spicy = kv ? JSON.parse(kv.v) : {}; } catch { this.spCfg.spicy = {}; }
       if (!(await ctx.storage.getAlarm())) await ctx.storage.setAlarm(Date.now() + 1000);
     });
   }
@@ -116,15 +139,47 @@ export class Recorder extends DurableObject {
   async alarm() {
     const now = Date.now();
     this.st.alarms++;
+    const live = usSession(now) && this.sp.signedIn();
     try {
-      this.flush();
+      // the trades: a row per coin every 30 s, also when the alarm comes every 10 s (the live flow in the session)
+      if (!live || now - this.lastFlush >= TICK_MS - 1000) { this.flush(); this.lastFlush = now; }
+      if (live && !this.sps.busy) this.ctx.waitUntil(this.spRound(now));
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else { try { this.ws.send('{"method":"ping"}'); } catch { this.connect(); } }
       if (now - this.lastNr >= 55e3) { this.lastNr = now; this.ctx.waitUntil(this.sendNr(now)); }
-      if (now - this.lastPrune > 3600e3) { this.sql.exec('DELETE FROM chunks WHERE t1 < ?', now - this.keepMs); this.lastPrune = now; }
+      if (now - this.lastPrune > 3600e3) { this.sql.exec('DELETE FROM chunks WHERE t1 < ?', now - this.keepMs); this.sql.exec('DELETE FROM lflow WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.lastPrune = now; }
     } finally {
-      await this.ctx.storage.setAlarm(now + TICK_MS);
+      await this.ctx.storage.setAlarm(now + (live ? SP_FAST : TICK_MS));
     }
+  }
+
+  // one round of the live flow: the ETFs due now (watched by an app: every 10 s, the rest every minute); a failure
+  // (429 too many requests or any other) doubles the pause for 5 min, a minute at most
+  async spRound(now) {
+    const S = this.sps;
+    if (now >= S.slowTill) S.mult = 1;
+    const due = this.unds.filter(u => now - (S.last[u] || 0) >= Math.min(60e3, ((now - (S.watch[u] || 0) < SP_WATCH) ? SP_FAST : SP_SLOW) * S.mult) - 1000);
+    if (!due.length) return;
+    S.busy = true;
+    try {
+      for (const und of due) {
+        const r = await this.lf.poll(und);
+        S.last[und] = Date.now();
+        // the minutes that can still change: the last three
+        const since = Math.floor((Date.now() - 3 * 60e3) / 1000);
+        for (const b of r.buckets) if (b.t >= since) this.sql.exec('INSERT OR REPLACE INTO lflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps);
+      }
+      S.polls++; S.lastOk = Date.now(); S.err = '';
+    } catch (e) {
+      S.fails++; S.err = `${new Date().toISOString()} ${e.message || e}`;
+      S.mult = Math.min(6, (S.mult || 1) * 2); S.slowTill = Date.now() + 5 * 60e3;
+      console.log(JSON.stringify({ level: 'warn', msg: 'spicytrade: ' + (e.message || e) }));
+    } finally { S.busy = false; }
+  }
+
+  spicyState() {
+    const S = this.sps;
+    return { signedIn: this.sp.signedIn(), session: usSession(Date.now()), lastOk: S.lastOk || null, err: S.err || null, polls: S.polls, fails: S.fails, slower: Date.now() < S.slowTill ? S.mult : 1, watched: Object.keys(S.watch).filter(u => Date.now() - S.watch[u] < SP_WATCH) };
   }
 
   // the minute's state to New Relic; never breaks the recorder
@@ -136,6 +191,9 @@ export class Recorder extends DurableObject {
     const quiet = this.st.lastMsg ? Math.round((now - this.st.lastMsg) / 1000) : -1;
     const ts = Math.floor(now / 1000);
     const events = [{ eventType: 'FlowRecorder', timestamp: ts, ok: quiet >= 0 && quiet < 300 ? 1 : 0, open: this.ws ? 1 : 0, connects: this.st.connects, quietSec: quiet, upSec: Math.round((now - this.st.started) / 1000), alarms: this.st.alarms, lastError: this.st.lastError || '' }];
+    const sp = this.spicyState();
+    events.push({ eventType: 'FlowRecorderSpicy', timestamp: ts, signedIn: sp.signedIn ? 1 : 0, session: sp.session ? 1 : 0, ok: !sp.session || !sp.signedIn ? 1 : sp.lastOk && now - sp.lastOk < 120e3 ? 1 : 0, polls: sp.polls - this.sps.nrPolls, fails: sp.fails - this.sps.nrFails, slower: sp.slower, lastError: sp.err || '' });
+    this.sps.nrPolls = sp.polls; this.sps.nrFails = sp.fails;
     for (const coin of this.coins) {
       const pc = this.st.perCoin[coin] || { trades: 0, last: 0 };
       const d = pc.trades - (this.nrPrev[coin] || 0);
@@ -162,8 +220,24 @@ export class Recorder extends DurableObject {
       const quiet = this.st.lastMsg ? Date.now() - this.st.lastMsg : null;
       const rows = [...this.sql.exec('SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin')];
       const ok = quiet != null && quiet < 5 * 60e3;
-      return json({ ok, socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
+      return json({ ok, spicy: this.spicyState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
+    if (u.pathname === '/liveflow') {
+      const und = String(u.searchParams.get('und') || '').toUpperCase();
+      if (!this.unds.includes(und)) return json({ error: 'unknown und', unds: this.unds }, 404);
+      this.sps.watch[und] = Date.now();
+      const from = Math.floor((Number(u.searchParams.get('from')) || nyDayStart(Date.now())) / 1000);
+      const b = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflow WHERE und = ? AND t >= ? ORDER BY t', und, from)];
+      const sp = this.spicyState();
+      return json({ signedIn: sp.signedIn, err: sp.err, at: sp.lastOk, b });
+    }
+    if (u.pathname === '/spicy/login') {
+      try { return json({ url: await this.sp.loginUrl(u.searchParams.get('redirect') || '') }); } catch (e) { return json({ error: e.message || String(e) }, 400); }
+    }
+    if (u.pathname === '/spicy/finish') {
+      try { await this.sp.finish(u.searchParams.get('u') || ''); this.sps.err = ''; return json({ ok: true }); } catch (e) { return json({ error: e.message || String(e) }, 400); }
+    }
+    if (u.pathname === '/spicy/out') { this.sp.signOut(); return json({ ok: true }); }
     if (u.pathname === '/trades') {
       const coin = u.searchParams.get('coin') || '';
       if (!this.coins.includes(coin)) return json({ error: 'unknown coin', coins: this.coins }, 404);
@@ -197,6 +271,7 @@ export default {
     if (!sameToken(got.trim(), want)) return json({ error: 'token', why: `the token does not match (got ${got.trim().length} chars, the worker has ${want.length})` }, 401);   // trimmed: a pasted secret often ends in a newline
     if (u.pathname === '/coins') return json(splitCoins(env.COINS));
     if (u.pathname === '/trades') return rec(env).fetch('https://rec/trades' + u.search);
+    if (u.pathname === '/liveflow' || u.pathname.startsWith('/spicy/')) return rec(env).fetch('https://rec' + u.pathname + u.search);
     return json({ error: 'not found' }, 404);
   },
   // every minute: wake the recorder up if it was restarted (its alarm keeps it going from there)
