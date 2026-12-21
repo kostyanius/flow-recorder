@@ -164,14 +164,18 @@ export class Recorder extends DurableObject {
     if (!due.length) return;
     S.busy = true;
     try {
-      for (const und of due) {
-        const r = await this.lf.poll(und);
+      // the ETFs side by side (one after another a round took most of a minute); one failing does not stop the others
+      const res = await Promise.allSettled(due.map(und => this.lf.poll(und).then(r => ({ und, r }))));
+      const since = Math.floor((Date.now() - 3 * 60e3) / 1000);   // the minutes that can still change: the last three
+      let bad = null;
+      for (const x of res) {
+        if (x.status !== 'fulfilled') { bad = bad || x.reason; continue; }
+        const { und, r } = x.value;
         S.last[und] = Date.now();
-        // the minutes that can still change: the last three
-        const since = Math.floor((Date.now() - 3 * 60e3) / 1000);
         for (const b of r.buckets) if (b.t >= since) this.sql.exec('INSERT OR REPLACE INTO lflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps);
         for (const b of r.bucketsD || []) if (b.t >= since) this.sql.exec('INSERT OR REPLACE INTO lflowd (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps);
       }
+      if (bad) throw bad;
       S.polls++; S.lastOk = Date.now(); S.err = '';
     } catch (e) {
       S.fails++; S.err = `${new Date().toISOString()} ${e.message || e}`;

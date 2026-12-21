@@ -154,15 +154,13 @@ export function createLiveFlow(sp, nyDayOf) {
     const q = await sp.call('read_instrument_quotes', { symbols: [und] }), u = (q.quotes || [])[0] || {};
     const spot = Number(u.mid || u.price || ((Number(u.bid) + Number(u.ask)) / 2));
     if (!(spot > 0)) throw new Error(und + ': no price');
+    // the calls of one look side by side, not one after another (0.99.277: six calls in a row per ETF, a round of four
+    // ETFs took most of a minute - the recorder looked once a minute instead of every 10 s)
     const cons = [];
-    for (const e of s.exps) {
-      const r = await sp.call('find_option_contracts', { underlying: und, expiry: e, nearStrike: spot });
-      for (const c of r.contracts || []) cons.push(c);
-    }
-    const mids = new Map();
-    for (let i = 0; i < cons.length; i += 40) {
-      const part = cons.slice(i, i + 40).map(c => ({ underlying: und, expiry: c.expirationDate, optionType: c.optionType, strike: c.strikePrice }));
-      const r = await sp.call('read_instrument_quotes', { contracts: part });
+    for (const r of await Promise.all(s.exps.map(e => sp.call('find_option_contracts', { underlying: und, expiry: e, nearStrike: spot })))) for (const c of r.contracts || []) cons.push(c);
+    const mids = new Map(), parts = [];
+    for (let i = 0; i < cons.length; i += 40) parts.push(cons.slice(i, i + 40).map(c => ({ underlying: und, expiry: c.expirationDate, optionType: c.optionType, strike: c.strikePrice })));
+    for (const r of await Promise.all(parts.map(part => sp.call('read_instrument_quotes', { contracts: part })))) {
       for (const x of r.quotes || []) { const k = occ(x.symbol), m = Number(x.mid) || (Number(x.bid) + Number(x.ask)) / 2; if (k && m > 0) mids.set(k, m); }
     }
     // the minute of the middle of the window since the last look (0.99.269: it was labelled with the minute of the look,
