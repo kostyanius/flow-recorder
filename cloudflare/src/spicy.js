@@ -144,7 +144,7 @@ export function createLiveFlow(sp, nyDayOf) {
   async function poll(und) {
     let s = U.get(und);
     const day = nyDayOf(Date.now() / 1000);
-    if (!s || s.day !== day) { s = { day, exps: null, prev: new Map(), buckets: new Map() }; U.set(und, s); }
+    if (!s || s.day !== day) { s = { day, exps: null, prev: new Map(), buckets: new Map(), bucketsD: new Map() }; U.set(und, s); }
     if (!s.exps) {
       const r = await sp.call('find_option_contracts', { underlying: und });
       const today = new Date((day * 86400 + 43200) * 1000).toISOString().slice(0, 10);
@@ -172,22 +172,50 @@ export function createLiveFlow(sp, nyDayOf) {
     const now = Date.now(), gap = !!s.lastAt && now - s.lastAt > 90e3, mid = s.lastAt && !gap ? (s.lastAt + now) / 2 : now - 30000;
     s.lastAt = now;
     const bt = Math.floor(mid / 60000) * 60;
-    let b = null;
+    // 0.99.274, the second way (bd, beside the first, compared with the job in the log): an option's price moves mostly
+    // with its underlying, not with its own trades - QQQ up a few cents, the calls dearer, which the first way read as
+    // calls bought. Here the part the underlying explains (delta x its move) is taken off first; what is left is the
+    // contract's own buying / selling. The delta from the prices themselves: the slope of the price over the strikes
+    // next to it, of the same expiration and kind (dV/dK ~ minus delta for a short-dated option), no extra calls.
+    const byExp = new Map();
+    for (const c of cons) { const g = `${c.expirationDate}|${c.optionType}`, m = mids.get(`${g}|${Number(c.strikePrice)}`); if (m > 0) (byExp.get(g) || byExp.set(g, []).get(g)).push([Number(c.strikePrice), m]); }
+    for (const a of byExp.values()) a.sort((x, y) => x[0] - y[0]);
+    const deltaOf = (c) => {
+      const a = byExp.get(`${c.expirationDate}|${c.optionType}`) || [], K = Number(c.strikePrice), i = a.findIndex(x => x[0] === K);
+      if (i < 0 || a.length < 2) return 0;
+      const lo = a[Math.max(0, i - 1)], hi = a[Math.min(a.length - 1, i + 1)];
+      if (hi[0] === lo[0]) return 0;
+      return Math.max(-1, Math.min(1, -(hi[1] - lo[1]) / (hi[0] - lo[0])));
+    };
+    const dS = s.prevSpot > 0 ? spot - s.prevSpot : 0;
+    let b = null, bd = null;
+    const add = (map, cur, bucketT, c, side, prem) => {
+      cur = cur || map.get(bucketT) || { t: bucketT, cb: 0, cs: 0, pb: 0, ps: 0 };
+      const [kb, ks] = c.optionType === 'C' ? ['cb', 'cs'] : ['pb', 'ps'];
+      if (side > 0) cur[kb] += prem; else if (side < 0) cur[ks] += prem; else { cur[kb] += prem / 2; cur[ks] += prem / 2; }
+      return cur;
+    };
     for (const c of cons) {
       const k = `${c.expirationDate}|${c.optionType}|${Number(c.strikePrice)}`, mid = mids.get(k), p = s.prev.get(k), vol = Number(c.volume) || 0;
-      let side = p?.side || 0;
-      if (p && mid > 0 && p.mid > 0) side = mid > p.mid + 1e-9 ? 1 : mid < p.mid - 1e-9 ? -1 : side;
+      let side = p?.side || 0, sideD = p?.sideD || 0;
+      if (p && mid > 0 && p.mid > 0) {
+        side = mid > p.mid + 1e-9 ? 1 : mid < p.mid - 1e-9 ? -1 : side;
+        // what is left after the underlying's part; under half a cent: no news, the last side stays
+        const rest = (mid - p.mid) - deltaOf(c) * dS;
+        sideD = rest > 0.005 ? 1 : rest < -0.005 ? -1 : sideD;
+      }
       if (p && !gap && vol > p.vol && mid > 0) {
         const prem = (vol - p.vol) * mid * (Number(c.sharesPerContract) || 100);
-        b = b || s.buckets.get(bt) || { t: bt, cb: 0, cs: 0, pb: 0, ps: 0 };
-        const [kb, ks] = c.optionType === 'C' ? ['cb', 'cs'] : ['pb', 'ps'];
-        if (side > 0) b[kb] += prem; else if (side < 0) b[ks] += prem; else { b[kb] += prem / 2; b[ks] += prem / 2; }
+        b = add(s.buckets, b, bt, c, side, prem);
+        bd = add(s.bucketsD, bd, bt, c, sideD, prem);
       }
-      s.prev.set(k, { vol, mid: mid > 0 ? mid : p?.mid, side });
+      s.prev.set(k, { vol, mid: mid > 0 ? mid : p?.mid, side, sideD });
     }
+    s.prevSpot = spot;
     if (b) s.buckets.set(bt, b);
+    if (bd) s.bucketsD.set(bt, bd);
     s.at = Date.now(); s.n = cons.length;
-    return { n: cons.length, buckets: [...s.buckets.values()] };
+    return { n: cons.length, buckets: [...s.buckets.values()], bucketsD: [...s.bucketsD.values()] };
   }
   const net = (und) => [...(U.get(und)?.buckets.values() || [])];
   return { poll, net, NY };

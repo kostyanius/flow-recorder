@@ -122,6 +122,7 @@ test('recorder: Spicytrade live flow - sign-in through it, looks, buckets served
     const lf = await (await r.fetch(new Request('https://rec/liveflow?und=QQQ'))).json();
     assert.equal(lf.signedIn, true);
     assert.equal(lf.b.length, 1);
+    assert.equal(lf.bd.length, 1);   // the second way kept beside
     assert.ok(Math.abs(lf.b[0].cb - 10 * 1.1 * 100) < 1e-6);
     assert.equal(new Date(lf.b[0].t * 1000).toISOString().slice(11, 16), '15:00');
     assert.equal(r.sps.last.SPY, Date.parse('2026-12-21T15:00:05Z'));   // SPY only at the first round

@@ -21,7 +21,7 @@
 //   GET /health                                -> {ok, socket, coins, rows, spicy}     (no token)
 //   GET /coins                                 -> ["xyz:GOLD", ...]                    (token)
 //   GET /trades?coin=xyz:GOLD&from=ms[&to=ms]  -> text/csv lines "t,px,sz,b", oldest first, at most 48 h (token)
-//   GET /liveflow?und=QQQ[&from=ms]            -> {signedIn, err, at, b: [{t, cb, cs, pb, ps}]} 1-min buckets  (token)
+//   GET /liveflow?und=QQQ[&from=ms]            -> {signedIn, err, at, b, bd: [{t, cb, cs, pb, ps}]} 1-min buckets (token)
 //   GET /spicy/login?redirect=<app address>    -> {url}: open it, sign in, the app gets the code back      (token)
 //   GET /spicy/finish?u=<the address it came back to>  -> {ok}                                    (token)
 //   GET /spicy/out                             -> {ok}                                                 (token)
@@ -77,6 +77,8 @@ export class Recorder extends DurableObject {
       }
       this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
       this.sql.exec('CREATE TABLE IF NOT EXISTS lflow (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
+      // the second way (the underlying's move taken off the option's price; MyTerminal compares both with the job)
+      this.sql.exec('CREATE TABLE IF NOT EXISTS lflowd (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
       const kv = [...this.sql.exec("SELECT v FROM kv WHERE k = 'spicy'")][0];
       try { this.spCfg.spicy = kv ? JSON.parse(kv.v) : {}; } catch { this.spCfg.spicy = {}; }
       if (!(await ctx.storage.getAlarm())) await ctx.storage.setAlarm(Date.now() + 1000);
@@ -147,7 +149,7 @@ export class Recorder extends DurableObject {
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else { try { this.ws.send('{"method":"ping"}'); } catch { this.connect(); } }
       if (now - this.lastNr >= 55e3) { this.lastNr = now; this.ctx.waitUntil(this.sendNr(now)); }
-      if (now - this.lastPrune > 3600e3) { this.sql.exec('DELETE FROM chunks WHERE t1 < ?', now - this.keepMs); this.sql.exec('DELETE FROM lflow WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.lastPrune = now; }
+      if (now - this.lastPrune > 3600e3) { this.sql.exec('DELETE FROM chunks WHERE t1 < ?', now - this.keepMs); this.sql.exec('DELETE FROM lflow WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lflowd WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.lastPrune = now; }
     } finally {
       await this.ctx.storage.setAlarm(now + (live ? SP_FAST : TICK_MS));
     }
@@ -168,6 +170,7 @@ export class Recorder extends DurableObject {
         // the minutes that can still change: the last three
         const since = Math.floor((Date.now() - 3 * 60e3) / 1000);
         for (const b of r.buckets) if (b.t >= since) this.sql.exec('INSERT OR REPLACE INTO lflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps);
+        for (const b of r.bucketsD || []) if (b.t >= since) this.sql.exec('INSERT OR REPLACE INTO lflowd (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps);
       }
       S.polls++; S.lastOk = Date.now(); S.err = '';
     } catch (e) {
@@ -228,8 +231,9 @@ export class Recorder extends DurableObject {
       this.sps.watch[und] = Date.now();
       const from = Math.floor((Number(u.searchParams.get('from')) || nyDayStart(Date.now())) / 1000);
       const b = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflow WHERE und = ? AND t >= ? ORDER BY t', und, from)];
+      const bd = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflowd WHERE und = ? AND t >= ? ORDER BY t', und, from)];
       const sp = this.spicyState();
-      return json({ signedIn: sp.signedIn, err: sp.err, at: sp.lastOk, b });
+      return json({ signedIn: sp.signedIn, err: sp.err, at: sp.lastOk, b, bd });
     }
     if (u.pathname === '/spicy/login') {
       try { return json({ url: await this.sp.loginUrl(u.searchParams.get('redirect') || '') }); } catch (e) { return json({ error: e.message || String(e) }, 400); }
