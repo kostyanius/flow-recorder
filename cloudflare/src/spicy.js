@@ -144,7 +144,7 @@ export function createLiveFlow(sp, nyDayOf) {
   async function poll(und) {
     let s = U.get(und);
     const day = nyDayOf(Date.now() / 1000);
-    if (!s || s.day !== day) { s = { day, exps: null, prev: new Map(), buckets: new Map(), bucketsD: new Map() }; U.set(und, s); }
+    if (!s || s.day !== day) { s = { day, exps: null, prev: new Map(), buckets: new Map(), bucketsD: new Map(), moves: new Map() }; U.set(und, s); }
     if (!s.exps) {
       const r = await sp.call('find_option_contracts', { underlying: und });
       const today = new Date((day * 86400 + 43200) * 1000).toISOString().slice(0, 10);
@@ -209,11 +209,14 @@ export function createLiveFlow(sp, nyDayOf) {
       }
       s.prev.set(k, { vol, mid: mid > 0 ? mid : p?.mid, side, sideD });
     }
+    // the underlying's own move in the minute (0.99.319): the plainest guess of the side - "it went up, so bought" -
+    // compared with the job in the log beside the two ways above, to see whether they know more than the price
+    if (s.prevSpot > 0 && !gap) { const m = s.moves.get(bt) || { t: bt, d: 0 }; m.d += dS; s.moves.set(bt, m); }
     s.prevSpot = spot;
     if (b) s.buckets.set(bt, b);
     if (bd) s.bucketsD.set(bt, bd);
     s.at = Date.now(); s.n = cons.length;
-    return { n: cons.length, buckets: [...s.buckets.values()], bucketsD: [...s.bucketsD.values()] };
+    return { n: cons.length, buckets: [...s.buckets.values()], bucketsD: [...s.bucketsD.values()], moves: [...s.moves.values()] };
   }
   const net = (und) => [...(U.get(und)?.buckets.values() || [])];
   return { poll, net, NY };
