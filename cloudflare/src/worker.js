@@ -33,6 +33,7 @@
 //                                                 env ALPACA_KEY_ID / ALPACA_SECRET win); delay s: 905 free plan, 5 real-time OPRA (token)
 // Token: "Authorization: Bearer <TOKEN>" or ?token= (wrangler secret put TOKEN).
 import { DurableObject } from 'cloudflare:workers';
+import { dayStats, sumStats, HL_OF } from './stats.js';
 import { parseChunk, chunkOf, tradeOf, csvOf, splitCoins, nyDayOf, usSession, nyDayStart, nyOffsetMs } from './lib.js';
 import { createSpicy, createLiveFlow } from './spicy.js';   // the same file as MyTerminal's www/js/spicy.js
 import { createNetflow, csvOfRows, NF_UNDS } from './netflow.js';
@@ -97,6 +98,8 @@ export class Recorder extends DurableObject {
       this.sql.exec('CREATE TABLE IF NOT EXISTS lflowd (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
       this.sql.exec('CREATE TABLE IF NOT EXISTS lmove (und TEXT NOT NULL, t INTEGER NOT NULL, d REAL, PRIMARY KEY (und, t))');
       this.sql.exec('CREATE TABLE IF NOT EXISTS nflow (und TEXT NOT NULL, t INTEGER NOT NULL, spot REAL, cb REAL, cs REAL, pb REAL, ps REAL, cv REAL, pv REAL, n INTEGER, PRIMARY KEY (und, t))');
+      // the daily comparison of the flow sources (stats.js), one row per NY day and ETF
+      this.sql.exec('CREATE TABLE IF NOT EXISTS fstats (day TEXT NOT NULL, und TEXT NOT NULL, s TEXT NOT NULL, PRIMARY KEY (day, und))');
       for (const r of this.sql.exec("SELECT k, v FROM kv WHERE k IN ('alpaca', 'nfstate')")) {
         try { if (r.k === 'alpaca') this.nfKeys = JSON.parse(r.v); else this.nfs.st = JSON.parse(r.v); } catch { /* fresh */ }
       }
@@ -170,6 +173,16 @@ export class Recorder extends DurableObject {
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else { try { this.ws.send('{"method":"ping"}'); } catch { this.connect(); } }
       if (now - this.lastNr >= 55e3) { this.lastNr = now; this.ctx.waitUntil(this.sendNr(now)); }
+      // the day's comparison of the flow sources once its session is over (16:45 NY, Mon-Fri)
+      { const l = now + nyOffsetMs(now), d = new Date(l), m = d.getUTCHours() * 60 + d.getUTCMinutes(), day = d.toISOString().slice(0, 10);
+        if (d.getUTCDay() >= 1 && d.getUTCDay() <= 5 && m >= 16 * 60 + 45 && this.statsDone !== day) { this.statsDone = day; try { this.statsRun(day); } catch (e) { this.st.statsErr = e.message; } } }
+      // the days before the comparison was added: once, a few per alarm (the trades of 120 days may be there)
+      if (this.statsBack == null) {
+        const have = new Set([...this.sql.exec('SELECT DISTINCT day FROM fstats')].map(r => r.day)), list = [];
+        for (let i = 1; i <= 120; i++) { const l = new Date(now + nyOffsetMs(now) - i * 86400e3); if (l.getUTCDay() >= 1 && l.getUTCDay() <= 5 && !have.has(l.toISOString().slice(0, 10))) list.push(l.toISOString().slice(0, 10)); }
+        this.statsBack = have.size ? [] : list;
+      }
+      for (let k = 0; k < 2 && this.statsBack.length; k++) { const dd = this.statsBack.shift(); try { this.statsRun(dd); } catch (e) { this.st.statsErr = e.message; } }
       if (now - this.lastPrune > 3600e3) { this.prune(now); this.sql.exec('DELETE FROM lflow WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lflowd WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lmove WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM nflow WHERE t < ?', Math.floor((now - NF_KEEP) / 1000)); this.lastPrune = now; }
     } finally {
       await this.ctx.storage.setAlarm(now + (live ? SP_FAST : TICK_MS));
@@ -288,8 +301,37 @@ export class Recorder extends DurableObject {
     }
   }
 
+  // the flow sources of one NY day ('YYYY-MM-DD') compared per ETF (stats.js); kept in fstats
+  statsRun(day) {
+    const day0 = Math.floor(nyDayStart(Date.parse(day + 'T17:00:00Z')) / 1000), a = day0 * 1000, b = (day0 + 86400) * 1000, out = {};
+    for (const und of this.unds) {
+      const coin = HL_OF[und], hl = [];
+      if (coin) for (const r of this.sql.exec('SELECT data FROM chunks WHERE coin = ? AND t1 >= ? AND t0 < ? ORDER BY t0', coin, a, b)) for (const x of parseChunk(r.data)) if (x.t >= a && x.t < b) hl.push(x);
+      const sp = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflow WHERE und = ? AND t >= ? AND t < ?', und, day0, day0 + 86400)];
+      const al = [...this.sql.exec('SELECT t, spot, cb, cs, pb, ps FROM nflow WHERE und = ? AND t >= ? AND t < ?', und, day0, day0 + 86400)];
+      const st = dayStats({ hl, sp, al }, day0);
+      if (!st.n.hl && !st.n.sp && !st.n.al) continue;
+      this.sql.exec('INSERT OR REPLACE INTO fstats (day, und, s) VALUES (?, ?, ?)', day, und, JSON.stringify(st));
+      out[und] = st;
+    }
+    return out;
+  }
+
   async fetch(req) {
     const u = new URL(req.url);
+    if (u.pathname === '/stats') {
+      const days = Math.max(1, Math.min(400, Number(u.searchParams.get('days')) || 30));
+      const rows = [...this.sql.exec('SELECT day, und, s FROM fstats ORDER BY day DESC')].map(r => ({ day: r.day, und: r.und, s: JSON.parse(r.s) }));
+      const dl = [...new Set(rows.map(r => r.day))].slice(0, days), sel = rows.filter(r => dl.includes(r.day));
+      return json({ days: dl, sum: sumStats(sel), rows: u.searchParams.get('rows') ? sel : undefined });
+    }
+    if (u.pathname === '/stats/run') {   // a past day again (or the days back: &back=N), e.g. right after this was added
+      const back = Math.max(0, Math.min(150, Number(u.searchParams.get('back')) || 0)), done = {};
+      const days = u.searchParams.get('day') ? [u.searchParams.get('day')] : [];
+      for (let i = 1; i <= back; i++) { const l = new Date(Date.now() + nyOffsetMs(Date.now()) - i * 86400e3); if (l.getUTCDay() >= 1 && l.getUTCDay() <= 5) days.push(l.toISOString().slice(0, 10)); }
+      for (const d of days) { if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue; done[d] = Object.keys(this.statsRun(d)); }
+      return json({ ok: true, done });
+    }
     if (u.pathname === '/kick') {
       if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + 1000);
       return json({ ok: true });
@@ -298,7 +340,7 @@ export class Recorder extends DurableObject {
       const quiet = this.st.lastMsg ? Date.now() - this.st.lastMsg : null;
       const rows = [...this.sql.exec('SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin')];
       const ok = quiet != null && quiet < 5 * 60e3;
-      return json({ ok, dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
+      return json({ ok, dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', fstats: { days: [...this.sql.exec('SELECT COUNT(DISTINCT day) AS n FROM fstats')][0]?.n || 0, pending: this.statsBack ? this.statsBack.length : null, err: this.st.statsErr || null }, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
     if (u.pathname === '/liveflow') {
       const und = String(u.searchParams.get('und') || '').toUpperCase();
@@ -370,6 +412,7 @@ export default {
     if (u.pathname === '/trades') return rec(env).fetch('https://rec/trades' + u.search);
     if (u.pathname === '/liveflow' || u.pathname.startsWith('/spicy/')) return rec(env).fetch('https://rec' + u.pathname + u.search);
     if (u.pathname === '/netflow' || u.pathname === '/netflow/state') return rec(env).fetch('https://rec' + u.pathname + u.search);
+    if (u.pathname === '/stats' || u.pathname === '/stats/run') return rec(env).fetch('https://rec' + u.pathname + u.search);
     if (u.pathname === '/alpaca/keys') return rec(env).fetch('https://rec/alpaca/keys', { method: 'POST', body: await req.text(), headers: { 'content-type': 'application/json' } });
     return json({ error: 'not found' }, 404);
   },
