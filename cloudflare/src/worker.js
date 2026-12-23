@@ -32,7 +32,7 @@ import { createSpicy, createLiveFlow } from './spicy.js';   // the same file as 
 
 const HL_WS = 'https://api.hyperliquid.xyz/ws';
 const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3;
-const SP_FAST = 10e3, SP_SLOW = 30e3, SP_WATCH = 120e3, LF_KEEP = 8 * 86400e3;
+const SP_FAST = 10e3, SP_SLOW = 30e3, SP_WATCH = 120e3, LF_KEEP = 120 * 86400e3;   // (120 days: the app's tester tries the live flow as it was)
 
 const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization', 'cache-control': 'no-store' };
 const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', ...cors } });
@@ -236,9 +236,10 @@ export class Recorder extends DurableObject {
       if (!this.unds.includes(und)) return json({ error: 'unknown und', unds: this.unds }, 404);
       this.sps.watch[und] = Date.now();
       const from = Math.floor((Number(u.searchParams.get('from')) || nyDayStart(Date.now())) / 1000);
-      const b = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflow WHERE und = ? AND t >= ? ORDER BY t', und, from)];
-      const bd = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflowd WHERE und = ? AND t >= ? ORDER BY t', und, from)];
-      const mv = [...this.sql.exec('SELECT t, d FROM lmove WHERE und = ? AND t >= ? ORDER BY t', und, from)];
+      const to = Math.floor((Number(u.searchParams.get('to')) || Date.now() + 86400e3) / 1000);   // (a past range: the tester)
+      const b = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflow WHERE und = ? AND t >= ? AND t < ? ORDER BY t', und, from, to)];
+      const bd = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflowd WHERE und = ? AND t >= ? AND t < ? ORDER BY t', und, from, to)];
+      const mv = [...this.sql.exec('SELECT t, d FROM lmove WHERE und = ? AND t >= ? AND t < ? ORDER BY t', und, from, to)];
       const sp = this.spicyState();
       return json({ signedIn: sp.signedIn, err: sp.err, at: sp.lastOk, b, bd, mv });
     }
