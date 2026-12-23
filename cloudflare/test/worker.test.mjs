@@ -220,3 +220,18 @@ test('recorder: net flow - keys from the app, a run a minute behind the delay, s
     assert.equal(fw.m, 'POST');
   } finally { Date.now = realNow; }
 });
+
+test('recorder: gold kept long, BTC after KEEP_HOURS; the oldest go above the size budget', async () => {
+  const { Recorder } = await import('../src/worker.js');
+  const ctx = fakeCtx();
+  const r = new Recorder(ctx, { COINS: 'xyz:GOLD,BTC', KEEP_HOURS: '48' });
+  const now = Date.parse('2026-12-21T15:00:00Z'), old = now - 10 * 86400e3;
+  for (const coin of ['xyz:GOLD', 'BTC']) ctx.db.prepare('INSERT INTO chunks (coin, t0, t1, n, data) VALUES (?, ?, ?, ?, ?)').run(coin, old, old + 1, 1, `${old},1,1,1,a`);
+  ctx.db.prepare('INSERT INTO chunks (coin, t0, t1, n, data) VALUES (?, ?, ?, ?, ?)').run('xyz:GOLD', now - 1000, now - 999, 1, `${now - 1000},1,1,1,b`);
+  r.prune(now);
+  const left = () => ctx.db.prepare('SELECT coin, t0 FROM chunks ORDER BY t0').all().map(x => x.coin + '@' + (x.t0 === old ? 'old' : 'new'));
+  assert.deepEqual(left(), ['xyz:GOLD@old', 'xyz:GOLD@new']);
+  let size = 5e9; r.dbSize = () => { const s = size; size -= 2e9; return s; };   // over the budget once
+  r.prune(now);
+  assert.deepEqual(left(), ['xyz:GOLD@new']);
+});

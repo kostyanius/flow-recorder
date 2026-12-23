@@ -10,7 +10,9 @@ preview_urls = false
 
 [vars]
 COINS = "xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500,BTC,ETH"
-KEEP_HOURS = "48"
+KEEP_HOURS = "48"          # BTC / ETH (the others below: as long as the space allows)
+LONG_COINS = "xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500"
+DB_MAX_GB = "4"            # the Free plan: 5 GB per account
 UNDS = "QQQ,SPY,DIA,GLD"   # the live options flow (Spicytrade): the ETFs it records
 NR_REGION = "EU"            # New Relic: npx wrangler secret put NR_LICENSE_KEY (optional)
 

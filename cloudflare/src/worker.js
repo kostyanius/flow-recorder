@@ -20,7 +20,8 @@
 //
 //   GET /health                                -> {ok, socket, coins, rows, spicy}     (no token)
 //   GET /coins                                 -> ["xyz:GOLD", ...]                    (token)
-//   GET /trades?coin=xyz:GOLD&from=ms[&to=ms]  -> text/csv lines "t,px,sz,b", oldest first, at most 48 h (token)
+//   GET /trades?coin=xyz:GOLD&from=ms[&to=ms]  -> text/csv lines "t,px,sz,b", oldest first, at most 48 h a request (token);
+//                                                 gold / silver / US100 / US500 kept as long as 4 GB allows, BTC / ETH 48 h
 //   GET /liveflow?und=QQQ[&from=ms]            -> {signedIn, err, at, b, bd: [{t, cb, cs, pb, ps}], mv: [{t, d}]} 1-min buckets, d = the ETF's move (token)
 //   GET /spicy/login?redirect=<app address>    -> {url}: open it, sign in, the app gets the code back      (token)
 //   GET /spicy/finish?u=<the address it came back to>  -> {ok}                                    (token)
@@ -56,6 +57,10 @@ export class Recorder extends DurableObject {
     super(ctx, env);
     this.coins = splitCoins(env.COINS);
     this.keepMs = (Number(env.KEEP_HOURS) || 48) * 3600e3;
+    // (the coins kept as long as the space allows, for the history tests of real order flow - a DAO turn backed by
+    // real buying or not; BTC / ETH are huge and their history is on Binance: KEEP_HOURS for them)
+    this.longCoins = new Set(String(env.LONG_COINS ?? 'xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500').split(',').map(x => x.trim()).filter(Boolean));
+    this.dbMax = (Number(env.DB_MAX_GB) || 4) * 1e9;   // the Free plan has 5 GB per account: the oldest go first above this
     this.sql = ctx.storage.sql;
     this.ws = null;
     this.buf = new Map();       // coin -> trades not written yet
@@ -165,7 +170,7 @@ export class Recorder extends DurableObject {
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else { try { this.ws.send('{"method":"ping"}'); } catch { this.connect(); } }
       if (now - this.lastNr >= 55e3) { this.lastNr = now; this.ctx.waitUntil(this.sendNr(now)); }
-      if (now - this.lastPrune > 3600e3) { this.sql.exec('DELETE FROM chunks WHERE t1 < ?', now - this.keepMs); this.sql.exec('DELETE FROM lflow WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lflowd WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lmove WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM nflow WHERE t < ?', Math.floor((now - NF_KEEP) / 1000)); this.lastPrune = now; }
+      if (now - this.lastPrune > 3600e3) { this.prune(now); this.sql.exec('DELETE FROM lflow WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lflowd WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lmove WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM nflow WHERE t < ?', Math.floor((now - NF_KEEP) / 1000)); this.lastPrune = now; }
     } finally {
       await this.ctx.storage.setAlarm(now + (live ? SP_FAST : TICK_MS));
     }
@@ -200,6 +205,18 @@ export class Recorder extends DurableObject {
       console.log(JSON.stringify({ level: 'warn', msg: 'spicytrade: ' + (e.message || e) }));
     } finally { S.busy = false; }
   }
+
+  // the short-kept coins after KEEP_HOURS; the long-kept ones while the database stays under DB_MAX_GB (then the
+  // oldest day of them goes, a day at a time)
+  prune(now) {
+    for (const c of this.coins) if (!this.longCoins.has(c)) this.sql.exec('DELETE FROM chunks WHERE coin = ? AND t1 < ?', c, now - this.keepMs);
+    for (let k = 0; k < 30; k++) {
+      const size = this.dbSize(); if (!(size > this.dbMax)) break;
+      const o = [...this.sql.exec('SELECT MIN(t0) AS t FROM chunks')][0]?.t; if (!o) break;
+      this.sql.exec('DELETE FROM chunks WHERE t1 < ?', Math.min(o + 86400e3, now - this.keepMs));
+    }
+  }
+  dbSize() { try { return Number(this.ctx.storage.sql.databaseSize) || 0; } catch { return 0; } }
 
   nfDelay() { return Math.max(1, Number(this.env.NF_DELAY) || Number(this.nfKeys.delay) || NF_DELAY); }
   // one minute of the net flow (the cron asks every minute; a run still going is not doubled): every ETF from where it
@@ -281,7 +298,7 @@ export class Recorder extends DurableObject {
       const quiet = this.st.lastMsg ? Date.now() - this.st.lastMsg : null;
       const rows = [...this.sql.exec('SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin')];
       const ok = quiet != null && quiet < 5 * 60e3;
-      return json({ ok, spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
+      return json({ ok, dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
     if (u.pathname === '/liveflow') {
       const und = String(u.searchParams.get('und') || '').toUpperCase();
