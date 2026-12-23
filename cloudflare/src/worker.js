@@ -25,16 +25,23 @@
 //   GET /spicy/login?redirect=<app address>    -> {url}: open it, sign in, the app gets the code back      (token)
 //   GET /spicy/finish?u=<the address it came back to>  -> {ok}                                    (token)
 //   GET /spicy/out                             -> {ok}                                                 (token)
+//   GET /netflow[?from=ms&to=ms]               -> text/csv as gex-levels' netflow.csv: the options net flow by trade (Alpaca),
+//                                                 1-min buckets, made here every minute of the session (default: the last 6 days)  (token)
+//   GET /netflow/state                         -> {keys, delay, err, lastOk, end: {und: s}}                (token)
+//   POST /alpaca/keys  {id, secret, delay}     -> {ok}: the Alpaca keys for the net flow (from the app, never in a URL;
+//                                                 env ALPACA_KEY_ID / ALPACA_SECRET win); delay s: 905 free plan, 5 real-time OPRA (token)
 // Token: "Authorization: Bearer <TOKEN>" or ?token= (wrangler secret put TOKEN).
 import { DurableObject } from 'cloudflare:workers';
-import { parseChunk, chunkOf, tradeOf, csvOf, splitCoins, nyDayOf, usSession, nyDayStart } from './lib.js';
+import { parseChunk, chunkOf, tradeOf, csvOf, splitCoins, nyDayOf, usSession, nyDayStart, nyOffsetMs } from './lib.js';
 import { createSpicy, createLiveFlow } from './spicy.js';   // the same file as MyTerminal's www/js/spicy.js
+import { createNetflow, csvOfRows, NF_UNDS } from './netflow.js';
 
 const HL_WS = 'https://api.hyperliquid.xyz/ws';
 const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3;
+const NF_KEEP = 400 * 86400e3, NF_DELAY = 905;   // the net flow: kept 400 days; the free plan: nothing of the last 15 min
 const SP_FAST = 10e3, SP_SLOW = 30e3, SP_WATCH = 120e3, LF_KEEP = 120 * 86400e3;   // (120 days: the app's tester tries the live flow as it was)
 
-const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization', 'cache-control': 'no-store' };
+const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'cache-control': 'no-store' };
 const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', ...cors } });
 
 function sameToken(a, b) {
@@ -64,6 +71,10 @@ export class Recorder extends DurableObject {
     this.sp = createSpicy({ getCfg: () => this.spCfg, saveCfg: async () => { this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', 'spicy', JSON.stringify(this.spCfg.spicy || {})); }, fetchFn: (u, o) => fetch(u, o), toolOrigin: null });
     this.lf = createLiveFlow(this.sp, nyDayOf);
     this.unds = String(env.UNDS || 'QQQ,SPY,DIA,GLD').split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
+    // the options net flow by trade (Alpaca): keys from env or the kv table (sent by the app), the state per ETF
+    this.nfKeys = {};
+    this.nf = createNetflow({ fetchFn: (u, o) => fetch(u, o), keys: () => (env.ALPACA_KEY_ID && env.ALPACA_SECRET ? { id: String(env.ALPACA_KEY_ID).trim(), secret: String(env.ALPACA_SECRET).trim() } : this.nfKeys) });
+    this.nfs = { busy: false, st: {}, err: '', lastOk: 0, runs: 0, info: {} };
     this.sps = { busy: false, last: {}, watch: {}, mult: 1, slowTill: 0, err: '', lastOk: 0, polls: 0, fails: 0, nrPolls: 0, nrFails: 0 };
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec('CREATE TABLE IF NOT EXISTS chunks (coin TEXT NOT NULL, t0 INTEGER NOT NULL, t1 INTEGER NOT NULL, n INTEGER NOT NULL, data TEXT NOT NULL)');
@@ -80,6 +91,10 @@ export class Recorder extends DurableObject {
       // the second way (the underlying's move taken off the option's price; MyTerminal compares both with the job)
       this.sql.exec('CREATE TABLE IF NOT EXISTS lflowd (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
       this.sql.exec('CREATE TABLE IF NOT EXISTS lmove (und TEXT NOT NULL, t INTEGER NOT NULL, d REAL, PRIMARY KEY (und, t))');
+      this.sql.exec('CREATE TABLE IF NOT EXISTS nflow (und TEXT NOT NULL, t INTEGER NOT NULL, spot REAL, cb REAL, cs REAL, pb REAL, ps REAL, cv REAL, pv REAL, n INTEGER, PRIMARY KEY (und, t))');
+      for (const r of this.sql.exec("SELECT k, v FROM kv WHERE k IN ('alpaca', 'nfstate')")) {
+        try { if (r.k === 'alpaca') this.nfKeys = JSON.parse(r.v); else this.nfs.st = JSON.parse(r.v); } catch { /* fresh */ }
+      }
       const kv = [...this.sql.exec("SELECT v FROM kv WHERE k = 'spicy'")][0];
       try { this.spCfg.spicy = kv ? JSON.parse(kv.v) : {}; } catch { this.spCfg.spicy = {}; }
       if (!(await ctx.storage.getAlarm())) await ctx.storage.setAlarm(Date.now() + 1000);
@@ -150,7 +165,7 @@ export class Recorder extends DurableObject {
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else { try { this.ws.send('{"method":"ping"}'); } catch { this.connect(); } }
       if (now - this.lastNr >= 55e3) { this.lastNr = now; this.ctx.waitUntil(this.sendNr(now)); }
-      if (now - this.lastPrune > 3600e3) { this.sql.exec('DELETE FROM chunks WHERE t1 < ?', now - this.keepMs); this.sql.exec('DELETE FROM lflow WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lflowd WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lmove WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.lastPrune = now; }
+      if (now - this.lastPrune > 3600e3) { this.sql.exec('DELETE FROM chunks WHERE t1 < ?', now - this.keepMs); this.sql.exec('DELETE FROM lflow WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lflowd WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lmove WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM nflow WHERE t < ?', Math.floor((now - NF_KEEP) / 1000)); this.lastPrune = now; }
     } finally {
       await this.ctx.storage.setAlarm(now + (live ? SP_FAST : TICK_MS));
     }
@@ -184,6 +199,43 @@ export class Recorder extends DurableObject {
       S.mult = Math.min(6, (S.mult || 1) * 2); S.slowTill = Date.now() + 5 * 60e3;
       console.log(JSON.stringify({ level: 'warn', msg: 'spicytrade: ' + (e.message || e) }));
     } finally { S.busy = false; }
+  }
+
+  nfDelay() { return Math.max(1, Number(this.env.NF_DELAY) || Number(this.nfKeys.delay) || NF_DELAY); }
+  // one minute of the net flow (the cron asks every minute; a run still going is not doubled): every ETF from where it
+  // stopped to the last whole minute the plan gives (now - delay), 9:30-16:15 New York on a weekday
+  async nfRound() {
+    const S = this.nfs;
+    if (S.busy) return { busy: true };
+    const now = Date.now(), nowS = Math.floor(now / 1000), off = nyOffsetMs(now) / 1000;
+    const day = nyDayOf(nowS), dow = new Date(day * 86400e3).getUTCDay();
+    if (dow === 0 || dow === 6) return { idle: 'weekend' };
+    const openTs = day * 86400 - off + 570 * 60, closeTs = day * 86400 - off + 975 * 60;
+    const end = Math.min(Math.floor((nowS - this.nfDelay()) / 60) * 60, closeTs);
+    if (end <= openTs) return { idle: 'before the first whole minute' };
+    const dayIso = new Date(day * 86400e3).toISOString().slice(0, 10);
+    S.busy = true;
+    try {
+      const errs = [];
+      for (const und of NF_UNDS) {
+        const st = S.st[und] || {};
+        if (st.end >= end) continue;
+        try {
+          const r = await this.nf.step(und, st, end, openTs, dayIso);
+          for (const x of r.rows) this.sql.exec('INSERT OR REPLACE INTO nflow (und, t, spot, cb, cs, pb, ps, cv, pv, n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', und, x.t, x.spot, x.cb, x.cs, x.pb, x.ps, x.cv, x.pv, x.n);
+          S.st[und] = r.st; if (r.info) S.info[und] = r.info;
+        } catch (e) { errs.push(`${und}: ${e.message || e}`); }   // this ETF waits for the next minute, the others go on
+      }
+      this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', 'nfstate', JSON.stringify(S.st));
+      S.runs++;
+      if (errs.length) { S.err = `${new Date().toISOString()} ${errs.join('; ')}`.slice(0, 400); console.log(JSON.stringify({ level: 'warn', msg: 'netflow: ' + S.err })); }
+      else { S.err = ''; S.lastOk = Date.now(); }
+      return { ok: !errs.length, end };
+    } finally { S.busy = false; }
+  }
+  nfState() {
+    const k = this.env.ALPACA_KEY_ID && this.env.ALPACA_SECRET ? 'env' : this.nfKeys.id ? 'app' : 'none';
+    return { keys: k, delay: this.nfDelay(), err: this.nfs.err || null, lastOk: this.nfs.lastOk || null, runs: this.nfs.runs, end: Object.fromEntries(Object.entries(this.nfs.st).map(([u, x]) => [u, x.end || 0])), info: this.nfs.info };
   }
 
   spicyState() {
@@ -229,7 +281,7 @@ export class Recorder extends DurableObject {
       const quiet = this.st.lastMsg ? Date.now() - this.st.lastMsg : null;
       const rows = [...this.sql.exec('SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin')];
       const ok = quiet != null && quiet < 5 * 60e3;
-      return json({ ok, spicy: this.spicyState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
+      return json({ ok, spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
     if (u.pathname === '/liveflow') {
       const und = String(u.searchParams.get('und') || '').toUpperCase();
@@ -242,6 +294,22 @@ export class Recorder extends DurableObject {
       const mv = [...this.sql.exec('SELECT t, d FROM lmove WHERE und = ? AND t >= ? AND t < ? ORDER BY t', und, from, to)];
       const sp = this.spicyState();
       return json({ signedIn: sp.signedIn, err: sp.err, at: sp.lastOk, b, bd, mv });
+    }
+    if (u.pathname === '/nftick') { const r = await this.nfRound().catch(e => ({ error: e.message })); return json(r); }
+    if (u.pathname === '/netflow') {
+      const now = Date.now(), from = Math.floor((Number(u.searchParams.get('from')) || now - 6 * 86400e3) / 1000), to = Math.floor((Number(u.searchParams.get('to')) || now + 86400e3) / 1000);
+      const rows = [...this.sql.exec('SELECT und, t, spot, cb, cs, pb, ps, cv, pv, n FROM nflow WHERE t >= ? AND t < ? ORDER BY t, und', from, to)];
+      return new Response(csvOfRows(rows), { headers: { 'content-type': 'text/csv', ...cors } });
+    }
+    if (u.pathname === '/netflow/state') return json(this.nfState());
+    if (u.pathname === '/alpaca/keys') {
+      let b = {}; try { b = await req.json(); } catch { /* empty */ }
+      const id = String(b.id || '').trim(), secret = String(b.secret || '').trim();
+      const keep = id ? { id, secret } : (b.keepKeys && this.nfKeys.id ? { id: this.nfKeys.id, secret: this.nfKeys.secret } : {});
+      this.nfKeys = { ...keep, ...(Number(b.delay) > 0 ? { delay: Math.round(Number(b.delay)) } : {}) };
+      this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', 'alpaca', JSON.stringify(this.nfKeys));
+      this.nfs.err = '';
+      return json({ ok: true, state: this.nfState() });
     }
     if (u.pathname === '/spicy/login') {
       try { return json({ url: await this.sp.loginUrl(u.searchParams.get('redirect') || '') }); } catch (e) { return json({ error: e.message || String(e) }, 400); }
@@ -273,7 +341,7 @@ export default {
   async fetch(req, env) {
     const u = new URL(req.url);
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
-    if (req.method !== 'GET') return json({ error: 'GET only' }, 405);
+    if (req.method !== 'GET' && !(req.method === 'POST' && u.pathname === '/alpaca/keys')) return json({ error: 'GET only' }, 405);
     if (u.pathname === '/health') return rec(env).fetch('https://rec/health');
     const h = req.headers.get('authorization') || '';
     const got = h.startsWith('Bearer ') ? h.slice(7) : (u.searchParams.get('token') || '');
@@ -284,10 +352,15 @@ export default {
     if (u.pathname === '/coins') return json(splitCoins(env.COINS));
     if (u.pathname === '/trades') return rec(env).fetch('https://rec/trades' + u.search);
     if (u.pathname === '/liveflow' || u.pathname.startsWith('/spicy/')) return rec(env).fetch('https://rec' + u.pathname + u.search);
+    if (u.pathname === '/netflow' || u.pathname === '/netflow/state') return rec(env).fetch('https://rec' + u.pathname + u.search);
+    if (u.pathname === '/alpaca/keys') return rec(env).fetch('https://rec/alpaca/keys', { method: 'POST', body: await req.text(), headers: { 'content-type': 'application/json' } });
     return json({ error: 'not found' }, 404);
   },
   // every minute: wake the recorder up if it was restarted (its alarm keeps it going from there)
   async scheduled(_ev, env, ctx) {
     ctx.waitUntil(rec(env).fetch('https://rec/kick'));
+    // the options net flow: a minute's run in its own request (its own subrequest budget)
+    const now = Date.now();   // (to 16:40: the free plan's last minutes come 15 min after the 16:15 close)
+    if (usSession(now) || usSession(now - 20 * 60e3)) ctx.waitUntil(rec(env).fetch('https://rec/nftick'));
   },
 };

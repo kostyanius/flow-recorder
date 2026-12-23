@@ -140,3 +140,83 @@ test('recorder: Spicytrade live flow - sign-in through it, looks, buckets served
     assert.equal(await ctx.storage.getAlarm(), now + 30e3);
   } finally { Date.now = realNow; }
 });
+
+test('net flow: the tick rule per contract, single-leg only, 1-min buckets (as netflow.py)', async () => {
+  const { sideAgg, csvOfRows } = await import('../src/netflow.js');
+  const last = {};
+  const C = 'QQQ261221C00600000', P = 'QQQ261221P00590000';
+  const { agg, used } = sideAgg([
+    { sym: C, t: 1000, p: 1.0, s: 1, c: '' },    // the first price of a contract: no side yet
+    { sym: C, t: 1010, p: 1.1, s: 2, c: '' },    // up: bought
+    { sym: C, t: 1015, p: 1.1, s: 1, c: '' },    // the same price: the side of the previous one
+    { sym: P, t: 1030, p: 2.0, s: 1, c: '' },
+    { sym: P, t: 1090, p: 1.9, s: 3, c: 'I' },   // down: sold (a single-leg condition)
+    { sym: P, t: 1095, p: 1.5, s: 5, c: 'f' },   // multi-leg: left out
+  ], last);
+  assert.equal(used, 3);
+  const b0 = agg.get(960), b1 = agg.get(1080);
+  assert.ok(Math.abs(b0[0] - (1.1 * 2 * 100 + 1.1 * 1 * 100)) < 1e-9); assert.equal(b0[4], 3); assert.equal(b0[6], 2);
+  assert.ok(Math.abs(b1[3] - 1.9 * 3 * 100) < 1e-9); assert.equal(b1[5], 3);
+  assert.deepEqual(last[P], [1.9, -1]);
+  assert.equal(csvOfRows([{ und: 'QQQ', t: 960, spot: 600, cb: 330, cs: 0, pb: 0, ps: 0, cv: 3, pv: 0, n: 2 }]),
+    'utc,und,spot,call_buy,call_sell,put_buy,put_sell,call_vol,put_vol,trades\n1970-01-01 00:16,QQQ,600.00,330,0,0,0,3,0,2\n');
+});
+
+test('recorder: net flow - keys from the app, a run a minute behind the delay, served as netflow.csv', async () => {
+  const { Recorder, default: worker } = await import('../src/worker.js');
+  const realNow = Date.now;
+  let now = Date.parse('2026-12-21T14:47:30Z');   // a Monday, 9:47:30 New York: the free plan has trades up to 9:32
+  Date.now = () => now;
+  try {
+    const asked = [];
+    globalThis.fetch = async (url, o = {}) => {
+      const ok = (j) => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify(j) });
+      if (typeof url === 'string' && url.includes('hyperliquid')) return { status: 101, webSocket: new FakeWS() };
+      asked.push(url);
+      assert.equal(o.headers['APCA-API-KEY-ID'], 'KID');
+      if (url.includes('/v2/stocks/')) return ok({ latestTrade: { p: 600 } });
+      if (url.includes('/options/snapshots/')) return ok({ snapshots: { QQQ261221C00600000: {}, QQQ261221P00590000: {} } });
+      if (url.includes('/options/trades')) {
+        const q = new URL(url).searchParams;
+        if (!q.get('symbols').startsWith('QQQ')) return ok({ trades: {} });
+        return ok({ trades: { QQQ261221C00600000: [{ t: '2026-12-21T14:30:10Z', p: 1.0, s: 1, c: 'I' }, { t: '2026-12-21T14:31:20.5Z', p: 1.2, s: 2, c: 'I' }] } });
+      }
+      return ok({});
+    };
+    const ctx = fakeCtx();
+    const r = new Recorder(ctx, { COINS: 'xyz:GOLD', UNDS: 'QQQ' });
+    // no keys yet: nothing asked
+    await r.nfRound();
+    assert.match(r.nfs.err, /no Alpaca keys/);
+    assert.equal(asked.length, 0);
+    // the keys come from the app (a POST, never in a URL), kept across restarts
+    const k = await (await r.fetch(new Request('https://rec/alpaca/keys', { method: 'POST', body: JSON.stringify({ id: 'KID', secret: 'SEC' }) }))).json();
+    assert.equal(k.state.keys, 'app'); assert.equal(k.state.delay, 905);
+    assert.equal(JSON.parse(ctx.db.prepare("SELECT v FROM kv WHERE k = 'alpaca'").get().v).id, 'KID');
+    const rr = await r.nfRound();
+    assert.equal(r.nfs.err, '', JSON.stringify(rr) + ' ' + asked.join(' '));
+    assert.ok(asked.length, JSON.stringify(rr));
+    const trq = new URL(asked.find(u => u.includes('/options/trades') && u.includes('QQQ'))).searchParams;
+    assert.equal(trq.get('start'), '2026-12-21T14:30:00Z'); assert.equal(trq.get('end'), '2026-12-21T14:32:00Z');   // 9:47:30 - 15:05 -> 9:32
+    const csv = await (await r.fetch(new Request('https://rec/netflow'))).text();
+    const lines = csv.trim().split('\n');
+    assert.equal(lines[0], 'utc,und,spot,call_buy,call_sell,put_buy,put_sell,call_vol,put_vol,trades');
+    assert.ok(lines.includes('2026-12-21 14:31,QQQ,600.00,240,0,0,0,2,0,1'));
+    assert.ok(lines.includes('2026-12-21 14:30,SPY,600.00,0,0,0,0,0,0,0'));
+    // the next minute: only the new one
+    now += 60e3; asked.length = 0;
+    await r.nfRound();
+    assert.equal(new URL(asked.find(u => u.includes('/options/trades'))).searchParams.get('start'), '2026-12-21T14:32:00Z');
+    assert.ok(!asked.some(u => u.includes('/options/snapshots/')));   // the contract list kept 15 min
+    // the state after a restart
+    const r2 = new Recorder(ctx, { COINS: 'xyz:GOLD', UNDS: 'QQQ' });
+    assert.equal(r2.nfs.st.QQQ.end, Date.parse('2026-12-21T14:33:00Z') / 1000);
+    assert.equal(r2.nfState().keys, 'app');
+    // the worker in front: POST only for the keys, with the token
+    const env = { TOKEN: 'tok', REC: { idFromName: () => 1, get: () => ({ fetch: async (u, o) => new Response(JSON.stringify({ u, m: o?.method || 'GET' })) }) } };
+    assert.equal((await worker.fetch(new Request('https://w/netflow', { method: 'POST' }), env)).status, 405);
+    assert.equal((await worker.fetch(new Request('https://w/alpaca/keys', { method: 'POST', body: '{}' }), env)).status, 401);
+    const fw = await (await worker.fetch(new Request('https://w/alpaca/keys', { method: 'POST', body: '{"id":"a"}', headers: { authorization: 'Bearer tok' } }), env)).json();
+    assert.equal(fw.m, 'POST');
+  } finally { Date.now = realNow; }
+});
