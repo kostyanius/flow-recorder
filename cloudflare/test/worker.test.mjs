@@ -125,6 +125,14 @@ test('recorder: Spicytrade live flow - sign-in through it, looks, buckets served
     assert.equal(lf.bd.length, 1);   // the second way kept beside
     assert.ok(Math.abs(lf.b[0].cb - 10 * 1.1 * 100) < 1e-6);
     assert.equal(new Date(lf.b[0].t * 1000).toISOString().slice(11, 16), '15:00');
+    // only the rows from 'since' on (an app polling merges them): none after that minute, the minute itself again
+    const t0 = lf.b[0].t;
+    const lp = await (await r.fetch(new Request('https://rec/liveflow?und=QQQ&since=' + (t0 + 60)))).json();
+    assert.equal(lp.part, true); assert.equal(lp.b.length, 0); assert.equal(lp.day0, lf.day0);
+    const lq = await (await r.fetch(new Request('https://rec/liveflow?und=QQQ&since=' + t0))).json();
+    assert.equal(lq.b.length, 1);
+    const lo = await (await r.fetch(new Request('https://rec/liveflow?und=QQQ&since=' + (lf.day0 - 86400)))).json();   // since yesterday: the whole day
+    assert.equal(lo.part, false); assert.equal(lo.b.length, 1);
     assert.equal(r.sps.last.SPY, Date.parse('2026-12-21T15:00:05Z'));   // SPY (not watched): every 30 s, not at 10 s
     assert.equal(await ctx.storage.getAlarm(), now + 10e3);              // the session: every 10 s
     const h = await (await r.fetch(new Request('https://rec/health'))).json();

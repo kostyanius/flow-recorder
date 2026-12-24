@@ -338,7 +338,9 @@ export class Recorder extends DurableObject {
     }
     if (u.pathname === '/health') {
       const quiet = this.st.lastMsg ? Date.now() - this.st.lastMsg : null;
-      const rows = [...this.sql.exec('SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin')];
+      // (the per-coin count scans the whole trades table: at most once an hour)
+      if (!this.hRows || Date.now() - this.hRows.at > 3600e3) this.hRows = { at: Date.now(), rows: [...this.sql.exec('SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin')] };
+      const rows = this.hRows.rows;
       const ok = quiet != null && quiet < 5 * 60e3;
       return json({ ok, dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', fstats: { days: [...this.sql.exec('SELECT COUNT(DISTINCT day) AS n FROM fstats')][0]?.n || 0, pending: this.statsBack ? this.statsBack.length : null, err: this.st.statsErr || null }, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
@@ -348,11 +350,14 @@ export class Recorder extends DurableObject {
       this.sps.watch[und] = Date.now();
       const from = Math.floor((Number(u.searchParams.get('from')) || nyDayStart(Date.now())) / 1000);
       const to = Math.floor((Number(u.searchParams.get('to')) || Date.now() + 86400e3) / 1000);   // (a past range: the tester)
-      const b = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflow WHERE und = ? AND t >= ? AND t < ? ORDER BY t', und, from, to)];
-      const bd = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflowd WHERE und = ? AND t >= ? AND t < ? ORDER BY t', und, from, to)];
-      const mv = [...this.sql.exec('SELECT t, d FROM lmove WHERE und = ? AND t >= ? AND t < ? ORDER BY t', und, from, to)];
+      // since (s): only the rows from then on - an app polling every 10 s read the whole day's rows of three tables
+      // each time, past the free 5M rows read a day; the app merges them into what it has (part: true)
+      const since = Math.floor(Number(u.searchParams.get('since')) || 0), f2 = since > from ? since : from;
+      const b = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflow WHERE und = ? AND t >= ? AND t < ? ORDER BY t', und, f2, to)];
+      const bd = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflowd WHERE und = ? AND t >= ? AND t < ? ORDER BY t', und, f2, to)];
+      const mv = [...this.sql.exec('SELECT t, d FROM lmove WHERE und = ? AND t >= ? AND t < ? ORDER BY t', und, f2, to)];
       const sp = this.spicyState();
-      return json({ signedIn: sp.signedIn, err: sp.err, at: sp.lastOk, b, bd, mv });
+      return json({ signedIn: sp.signedIn, err: sp.err, at: sp.lastOk, day0: from, part: f2 > from, since: f2, b, bd, mv });
     }
     if (u.pathname === '/nftick') { const r = await this.nfRound().catch(e => ({ error: e.message })); return json(r); }
     if (u.pathname === '/netflow') {
