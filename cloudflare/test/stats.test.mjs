@@ -57,3 +57,25 @@ test('recorder: /stats/run over the stored day, /stats sums it', async () => {
   assert.equal(st.sum.QQQ.agree.hl_sp.m1, 0);
   assert.ok(st.sum.QQQ.pred.hl.h30.n > 0);
 });
+
+test('New Relic: the flow sources minute by minute and the daily comparison', async () => {
+  const { Recorder } = await import('../src/worker.js');
+  const db = new DatabaseSync(':memory:');
+  const ctx = { storage: { sql: { exec: (q, ...a) => { const st = db.prepare(q); return /^\s*(SELECT)/i.test(q) ? st.all(...a) : (st.run(...a), []); } }, getAlarm: async () => 1, setAlarm: async () => {} }, blockConcurrencyWhile: (fn) => fn(), waitUntil: () => {} };
+  const sent = [];
+  globalThis.fetch = async (url, o) => { if (String(url).includes('nr-data') || String(url).includes('newrelic')) { sent.push(...JSON.parse(o.body)); return { ok: true, status: 200, text: async () => '' }; } return { status: 101, webSocket: { accept() {}, send() {}, close() {}, addEventListener() {} } }; };
+  const r = new Recorder(ctx, { COINS: 'xyz:XYZ100', UNDS: 'DIA', NR_LICENSE_KEY: 'k', NR_REGION: 'EU' });
+  const t = Math.floor(Date.now() / 60000) * 60;
+  r.fsAdd('qw', 'DIA', { t: t - 600, cb: 10, cs: 2, pb: 1, ps: 3 });
+  r.fsAdd('sp', 'DIA', { t: t - 600, cb: 5, cs: 0, pb: 0, ps: 0 });
+  r.fsAdd('sp', 'DIA', { t, cb: 1, cs: 0, pb: 0, ps: 0 });   // the minute still going: kept back
+  const src = session();
+  for (const x of src.sp) db.prepare('INSERT INTO lflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)').run('DIA', x.t, x.cb, x.cs, x.pb, x.ps);
+  for (const x of src.sp) db.prepare('INSERT INTO qflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)').run('DIA', x.t, x.cb, x.cs, x.pb, x.ps);
+  r.statsRun(DAY);
+  await r.sendNr(Date.now());
+  const fm = sent.filter(e => e.eventType === 'FlowSourceMinute');
+  assert.deepEqual(fm.map(e => [e.src, e.net]).sort(), [['qw', 10], ['sp', 5]]);
+  const ag = sent.find(e => e.eventType === 'FlowSourceAgree' && e.pair === 'Spicytrade / QuantWheel');
+  assert.equal(ag.m1Pct, 100); assert.equal(ag.day, DAY);
+});

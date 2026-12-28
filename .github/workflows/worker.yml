@@ -13,6 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      NR_LIC: ${{ secrets.NR_LICENSE_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -25,3 +26,13 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: cloudflare
+      # (MyTerminal 0.99.512) New Relic's ingest key for the worker, from the repo secret NR_LICENSE_KEY when it is set
+      # (the same key as gex-levels' NR_LICENSE_KEY); without it the worker sends nothing to New Relic
+      - name: New Relic key on the worker
+        if: ${{ env.CF_TOKEN != '' && env.NR_LIC != '' }}
+        working-directory: cloudflare
+        env:
+          NR_LIC: ${{ secrets.NR_LICENSE_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: printf '%s' "$NR_LIC" | npx --yes wrangler@4 secret put NR_LICENSE_KEY

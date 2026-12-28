@@ -1,0 +1,23 @@
+# New Relic for flow-recorder: the dashboard (newrelic/dashboard.json), the alert policy "flow-recorder" with its
+# conditions and a workflow to the Discord channel the gex-levels alerts already use (newrelic/apply.py).
+# Needs the repo secret NR_USER_KEY (New Relic -> your name -> API keys -> Create a key -> User, NRAK-...).
+# Runs by hand (Actions -> newrelic -> Run workflow) and on a change of the files; running it again duplicates nothing.
+name: newrelic
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["newrelic/**", ".github/workflows/newrelic.yml"]
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    env:
+      NR_USER_KEY: ${{ secrets.NR_USER_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dashboard, alerts, workflow
+        if: ${{ env.NR_USER_KEY != '' }}
+        run: python3 newrelic/apply.py
+      - name: No key yet
+        if: ${{ env.NR_USER_KEY == '' }}
+        run: echo "::warning::Set the repo secret NR_USER_KEY (a New Relic User key) and run this again"

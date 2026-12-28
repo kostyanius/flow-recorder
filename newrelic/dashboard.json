@@ -1,154 +1,336 @@
 {
- "name": "flow-recorder: Cloudflare limits",
- "description": "Durable Object SQL rows read / written against the Workers Free plan (5 M read, 100 k written a UTC day)",
- "permissions": "PUBLIC_READ_WRITE",
- "pages": [
-  {
-   "name": "Limits",
-   "widgets": [
+  "name": "flow-recorder",
+  "description": "Durable Object SQL rows read / written against the Workers Free plan (5 M read, 100 k written a UTC day)",
+  "permissions": "PUBLIC_READ_WRITE",
+  "pages": [
     {
-     "title": "Today, % of the free day (read / written)",
-     "layout": {
-      "column": 1,
-      "row": 1,
-      "width": 4,
-      "height": 3
-     },
-     "visualization": {
-      "id": "viz.billboard"
-     },
-     "rawConfiguration": {
-      "nrqlQueries": [
-       {
-        "accountIds": [
-         8614199
-        ],
-        "query": "SELECT latest(dayReadPct) AS 'Rows read, %', latest(dayWritePct) AS 'Rows written, %', latest(dayRowsRead) AS 'Rows read', latest(dayRowsWritten) AS 'Rows written' FROM FlowRecorderUsage SINCE 30 minutes ago"
-       }
-      ],
-      "thresholds": [
-       {
-        "alertSeverity": "WARNING",
-        "value": 60
-       },
-       {
-        "alertSeverity": "CRITICAL",
-        "value": 85
-       }
+      "name": "Limits",
+      "widgets": [
+        {
+          "title": "Today, % of the free day (read / written)",
+          "layout": {
+            "column": 1,
+            "row": 1,
+            "width": 4,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.billboard"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT latest(dayReadPct) AS 'Rows read, %', latest(dayWritePct) AS 'Rows written, %', latest(dayRowsRead) AS 'Rows read', latest(dayRowsWritten) AS 'Rows written' FROM FlowRecorderUsage SINCE 30 minutes ago"
+              }
+            ],
+            "thresholds": [
+              {
+                "alertSeverity": "WARNING",
+                "value": 60
+              },
+              {
+                "alertSeverity": "CRITICAL",
+                "value": 85
+              }
+            ]
+          }
+        },
+        {
+          "title": "Day so far, % of the free plan",
+          "layout": {
+            "column": 5,
+            "row": 1,
+            "width": 8,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.line"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT latest(dayReadPct) AS 'read %', latest(dayWritePct) AS 'written %' FROM FlowRecorderUsage TIMESERIES 10 minutes SINCE 1 day ago"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Rows read a minute, by query",
+          "layout": {
+            "column": 1,
+            "row": 4,
+            "width": 8,
+            "height": 4
+          },
+          "visualization": {
+            "id": "viz.area"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT sum(rowsRead) FROM FlowRecorderQuery FACET q TIMESERIES 5 minutes SINCE 6 hours ago LIMIT 10"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Top queries today (rows read)",
+          "layout": {
+            "column": 9,
+            "row": 4,
+            "width": 4,
+            "height": 4
+          },
+          "visualization": {
+            "id": "viz.table"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT sum(rowsRead) AS 'rows read', sum(rowsWritten) AS 'rows written', sum(calls) AS calls FROM FlowRecorderQuery FACET q SINCE today LIMIT 15"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Rows written a minute, by query",
+          "layout": {
+            "column": 1,
+            "row": 8,
+            "width": 8,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.area"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT sum(rowsWritten) FROM FlowRecorderQuery FACET q TIMESERIES 5 minutes SINCE 6 hours ago LIMIT 10"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Recorder alive (last minute)",
+          "layout": {
+            "column": 9,
+            "row": 8,
+            "width": 4,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.billboard"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT latest(ok) AS 'socket ok', latest(quietSec) AS 'quiet, s', latest(connects) AS connects FROM FlowRecorder SINCE 10 minutes ago"
+              }
+            ]
+          }
+        }
       ]
-     }
     },
     {
-     "title": "Day so far, % of the free plan",
-     "layout": {
-      "column": 5,
-      "row": 1,
-      "width": 8,
-      "height": 3
-     },
-     "visualization": {
-      "id": "viz.line"
-     },
-     "rawConfiguration": {
-      "nrqlQueries": [
-       {
-        "accountIds": [
-         8614199
-        ],
-        "query": "SELECT latest(dayReadPct) AS 'read %', latest(dayWritePct) AS 'written %' FROM FlowRecorderUsage TIMESERIES 10 minutes SINCE 1 day ago"
-       }
+      "name": "Flow sources",
+      "description": "Spicytrade, QuantWheel, Alpaca and Hyperliquid side by side",
+      "widgets": [
+        {
+          "title": "DIA (US30): net options flow per minute by source, $",
+          "layout": {
+            "column": 1,
+            "row": 1,
+            "width": 6,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.line"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT sum(net) FROM FlowSourceMinute WHERE und = 'DIA' FACET src TIMESERIES 1 minute SINCE 8 hours ago"
+              }
+            ]
+          }
+        },
+        {
+          "title": "SPY (US500): net options flow per minute by source, $",
+          "layout": {
+            "column": 7,
+            "row": 1,
+            "width": 6,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.line"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT sum(net) FROM FlowSourceMinute WHERE und = 'SPY' FACET src TIMESERIES 1 minute SINCE 8 hours ago"
+              }
+            ]
+          }
+        },
+        {
+          "title": "QQQ (US100): net options flow per minute by source, $",
+          "layout": {
+            "column": 1,
+            "row": 4,
+            "width": 6,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.line"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT sum(net) FROM FlowSourceMinute WHERE und = 'QQQ' FACET src TIMESERIES 1 minute SINCE 8 hours ago"
+              }
+            ]
+          }
+        },
+        {
+          "title": "GLD (gold): net options flow per minute by source, $",
+          "layout": {
+            "column": 7,
+            "row": 4,
+            "width": 6,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.line"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT sum(net) FROM FlowSourceMinute WHERE und = 'GLD' FACET src TIMESERIES 1 minute SINCE 8 hours ago"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Spicytrade vs QuantWheel: same direction, % (5-min, by day)",
+          "layout": {
+            "column": 1,
+            "row": 7,
+            "width": 6,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.line"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT average(m5Pct) FROM FlowSourceAgree WHERE pair = 'Spicytrade / QuantWheel' FACET und TIMESERIES 1 day SINCE 30 days ago"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Same direction over 30 days, % (5-min)",
+          "layout": {
+            "column": 7,
+            "row": 7,
+            "width": 6,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.bar"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT average(m5Pct) FROM FlowSourceAgree FACET pair, und SINCE 30 days ago LIMIT 50"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Each day: how often two sources agree",
+          "layout": {
+            "column": 1,
+            "row": 10,
+            "width": 12,
+            "height": 4
+          },
+          "visualization": {
+            "id": "viz.table"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT latest(m1Pct) AS '1-min %', latest(m5Pct) AS '5-min %', latest(minutes) AS 'minutes' FROM FlowSourceAgree FACET day, und, pair SINCE 30 days ago LIMIT 300"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Which source points where the price goes (30 days)",
+          "layout": {
+            "column": 1,
+            "row": 14,
+            "width": 12,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.table"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT average(h15Pct) AS 'right in 15 min, %', average(h30Pct) AS 'right in 30 min, %', average(h30Bp) AS 'bp per minute (30 min)', sum(n) AS 'minutes' FROM FlowSourcePred FACET src, und SINCE 30 days ago LIMIT 50"
+              }
+            ]
+          }
+        }
       ]
-     }
-    },
-    {
-     "title": "Rows read a minute, by query",
-     "layout": {
-      "column": 1,
-      "row": 4,
-      "width": 8,
-      "height": 4
-     },
-     "visualization": {
-      "id": "viz.area"
-     },
-     "rawConfiguration": {
-      "nrqlQueries": [
-       {
-        "accountIds": [
-         8614199
-        ],
-        "query": "SELECT sum(rowsRead) FROM FlowRecorderQuery FACET q TIMESERIES 5 minutes SINCE 6 hours ago LIMIT 10"
-       }
-      ]
-     }
-    },
-    {
-     "title": "Top queries today (rows read)",
-     "layout": {
-      "column": 9,
-      "row": 4,
-      "width": 4,
-      "height": 4
-     },
-     "visualization": {
-      "id": "viz.table"
-     },
-     "rawConfiguration": {
-      "nrqlQueries": [
-       {
-        "accountIds": [
-         8614199
-        ],
-        "query": "SELECT sum(rowsRead) AS 'rows read', sum(rowsWritten) AS 'rows written', sum(calls) AS calls FROM FlowRecorderQuery FACET q SINCE today LIMIT 15"
-       }
-      ]
-     }
-    },
-    {
-     "title": "Rows written a minute, by query",
-     "layout": {
-      "column": 1,
-      "row": 8,
-      "width": 8,
-      "height": 3
-     },
-     "visualization": {
-      "id": "viz.area"
-     },
-     "rawConfiguration": {
-      "nrqlQueries": [
-       {
-        "accountIds": [
-         8614199
-        ],
-        "query": "SELECT sum(rowsWritten) FROM FlowRecorderQuery FACET q TIMESERIES 5 minutes SINCE 6 hours ago LIMIT 10"
-       }
-      ]
-     }
-    },
-    {
-     "title": "Recorder alive (last minute)",
-     "layout": {
-      "column": 9,
-      "row": 8,
-      "width": 4,
-      "height": 3
-     },
-     "visualization": {
-      "id": "viz.billboard"
-     },
-     "rawConfiguration": {
-      "nrqlQueries": [
-       {
-        "accountIds": [
-         8614199
-        ],
-        "query": "SELECT latest(ok) AS 'socket ok', latest(quietSec) AS 'quiet, s', latest(connects) AS connects FROM FlowRecorder SINCE 10 minutes ago"
-       }
-      ]
-     }
     }
-   ]
-  }
- ]
+  ]
 }

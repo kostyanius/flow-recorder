@@ -63,6 +63,7 @@ function sameToken(a, b) {
 export class Recorder extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.fsm = new Map(); this.nrq = [];   // the flow sources for New Relic (fsAdd, statsRun -> nr)
     this.coins = splitCoins(env.COINS);
     this.keepMs = (Number(env.KEEP_HOURS) || 48) * 3600e3;
     // (the coins kept as long as the space allows, for the history tests of real order flow - a DAO turn backed by
@@ -209,7 +210,7 @@ export class Recorder extends DurableObject {
       if (live && !this.sps.busy) this.ctx.waitUntil(this.spRound(now));
       // QuantWheel: every 30 s in the session, its finished minutes written once
       if (usSession(now) && this.qw.S && now - this.qw.S.last >= 29e3) this.ctx.waitUntil(this.qw.round(this.unds, now).then(() => {
-        for (const [und, b] of this.qw.toWrite()) this.sql.exec('INSERT OR REPLACE INTO qflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps);
+        for (const [und, b] of this.qw.toWrite()) { this.sql.exec('INSERT OR REPLACE INTO qflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps); this.fsAdd('qw', und, b); }
       }).catch((e) => { this.qw.S.err = e.message; }));
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else { try { this.ws.send('{"method":"ping"}'); } catch { this.connect(); } }
@@ -247,7 +248,7 @@ export class Recorder extends DurableObject {
         if (x.status !== 'fulfilled') { bad = bad || x.reason; continue; }
         const { und, r } = x.value;
         S.last[und] = Date.now();
-        for (const b of r.buckets) if (b.t >= since) this.sql.exec('INSERT OR REPLACE INTO lflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps);
+        for (const b of r.buckets) if (b.t >= since) { this.sql.exec('INSERT OR REPLACE INTO lflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps); this.fsAdd('sp', und, b); }
         for (const b of r.bucketsD || []) if (b.t >= since) this.sql.exec('INSERT OR REPLACE INTO lflowd (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps);
         for (const m of r.moves || []) if (m.t >= since) this.sql.exec('INSERT OR REPLACE INTO lmove (und, t, d) VALUES (?, ?, ?)', und, m.t, m.d);
       }
@@ -293,7 +294,7 @@ export class Recorder extends DurableObject {
         if (st.end >= end) continue;
         try {
           const r = await this.nf.step(und, st, end, openTs, dayIso);
-          for (const x of r.rows) this.sql.exec('INSERT OR REPLACE INTO nflow (und, t, spot, cb, cs, pb, ps, cv, pv, n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', und, x.t, x.spot, x.cb, x.cs, x.pb, x.ps, x.cv, x.pv, x.n);
+          for (const x of r.rows) { this.sql.exec('INSERT OR REPLACE INTO nflow (und, t, spot, cb, cs, pb, ps, cv, pv, n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', und, x.t, x.spot, x.cb, x.cs, x.pb, x.ps, x.cv, x.pv, x.n); this.fsAdd('al', und, x); }
           S.st[und] = r.st; if (r.info) S.info[und] = r.info;
         } catch (e) { errs.push(`${und}: ${e.message || e}`); }   // this ETF waits for the next minute, the others go on
       }
@@ -338,6 +339,17 @@ export class Recorder extends DurableObject {
     events.push({ eventType: 'FlowRecorderUsage', timestamp: ts, rowsRead: us.rowsRead, rowsWritten: us.rowsWritten, day: us.day,
       dayRowsRead: us.dayRowsRead, dayRowsWritten: us.dayRowsWritten, dayReadPct: us.dayReadPct, dayWritePct: us.dayWritePct });
     for (const x of us.per.slice(0, 10)) events.push({ eventType: 'FlowRecorderQuery', timestamp: ts, ...x });
+    // (MyTerminal 0.99.512) the flow sources side by side, minute by minute (FlowSourceMinute: a Spicytrade minute once it is
+    // over - it is rewritten by each look until then; QuantWheel's and Alpaca's come finished), and the daily comparison
+    // (FlowSourceAgree / FlowSourcePred, after the close) - in New Relic instead of the app's log
+    let nfs = 0;
+    for (const [k, x] of this.fsm) {
+      if (x.src === 'sp' && x.t * 1000 > now - 120e3) continue;
+      if (nfs++ >= 400) break;
+      events.push({ eventType: 'FlowSourceMinute', timestamp: x.t * 1000, src: x.src, und: x.und, net: x.net, prem: x.prem, callNet: x.cn, putNet: x.pn });
+      this.fsm.delete(k);
+    }
+    events.push(...this.nrq.splice(0, 300));
     try {
       const r = await fetch(`https://${host}/v1/accounts/events`, { method: 'POST', headers: { 'content-type': 'application/json', 'Api-Key': key }, body: JSON.stringify(events) });
       this.st.nr = `${new Date(now).toISOString()} ${region} HTTP ${r.status}${r.ok ? '' : ' ' + (await r.text()).slice(0, 200)}`;
@@ -346,6 +358,14 @@ export class Recorder extends DurableObject {
       this.st.nr = `${new Date(now).toISOString()} ${e.message}`;
       console.log(JSON.stringify({ level: 'warn', msg: 'New Relic: ' + e.message }));
     }
+  }
+
+  // a minute of one flow source for New Relic (net: calls bought - sold minus puts bought - sold, money)
+  fsAdd(src, und, b) {
+    const m = this.fsm || (this.fsm = new Map());
+    if (m.size > 5000) return;   // New Relic away for long: not without end
+    const cn = (b.cb || 0) - (b.cs || 0), pn = (b.pb || 0) - (b.ps || 0);
+    m.set(src + '|' + und + '|' + b.t, { src, und, t: b.t, cn, pn, net: cn - pn, prem: (b.cb || 0) + (b.cs || 0) + (b.pb || 0) + (b.ps || 0) });
   }
 
   // the flow sources of one NY day ('YYYY-MM-DD') compared per ETF (stats.js); kept in fstats
@@ -361,6 +381,14 @@ export class Recorder extends DurableObject {
       if (!st.n.hl && !st.n.sp && !st.n.al && !st.n.qw) continue;
       this.sql.exec('INSERT OR REPLACE INTO fstats (day, und, s) VALUES (?, ?, ?)', day, und, JSON.stringify(st));
       out[und] = st;
+      const nm = { hl: 'Hyperliquid', sp: 'Spicytrade', al: 'Alpaca', qw: 'QuantWheel' }, q = this.nrq || (this.nrq = []);
+      if (q.length < 1000) {
+        for (const [pair, v] of Object.entries(st.agree)) {
+          const [a, b] = pair.split('_');
+          q.push({ eventType: 'FlowSourceAgree', day, und, pair: nm[a] + ' / ' + nm[b], m1Pct: v.m1.n ? Math.round(v.m1.same / v.m1.n * 1000) / 10 : null, m5Pct: v.m5.n ? Math.round(v.m5.same / v.m5.n * 1000) / 10 : null, minutes: v.m1.n });
+        }
+        for (const [src, v] of Object.entries(st.pred)) q.push({ eventType: 'FlowSourcePred', day, und, src: nm[src], h15Pct: v.h15.n ? Math.round(v.h15.hit / v.h15.n * 1000) / 10 : null, h30Pct: v.h30.n ? Math.round(v.h30.hit / v.h30.n * 1000) / 10 : null, h30Bp: v.h30.bp, n: v.h30.n });
+      }
     }
     return out;
   }
