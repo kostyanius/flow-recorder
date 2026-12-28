@@ -37,6 +37,7 @@ import { dayStats, sumStats, HL_OF } from './stats.js';
 import { parseChunk, chunkOf, tradeOf, csvOf, splitCoins, nyDayOf, usSession, nyDayStart, nyOffsetMs } from './lib.js';
 import { createSpicy, createLiveFlow } from './spicy.js';   // the same file as MyTerminal's www/js/spicy.js
 import { createNetflow, csvOfRows, NF_UNDS } from './netflow.js';
+import { verifyFirebase, looksJwt } from './fbauth.js';
 
 const HL_WS = 'https://api.hyperliquid.xyz/ws';
 const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3;
@@ -410,9 +411,15 @@ export default {
     const h = req.headers.get('authorization') || '';
     const got = h.startsWith('Bearer ') ? h.slice(7) : (u.searchParams.get('token') || '');
     const want = String(env.TOKEN || '').trim();
-    if (!want) return json({ error: 'token', why: 'TOKEN is not set on this worker (npx wrangler secret put TOKEN)' }, 401);
     if (!got) return json({ error: 'token', why: 'no token in the request' }, 401);
-    if (!sameToken(got.trim(), want)) return json({ error: 'token', why: `the token does not match (got ${got.trim().length} chars, the worker has ${want.length})` }, 401);   // trimmed: a pasted secret often ends in a newline
+    // the app's Google sign-in (a Firebase ID token): nothing shared built into the app; the old TOKEN still works
+    if (looksJwt(got.trim())) {
+      try { await verifyFirebase(got.trim(), env); }
+      catch (e) { return json({ error: 'token', why: 'sign-in: ' + e.message }, 401); }
+    } else {
+      if (!want) return json({ error: 'token', why: 'TOKEN is not set on this worker (npx wrangler secret put TOKEN)' }, 401);
+      if (!sameToken(got.trim(), want)) return json({ error: 'token', why: `the token does not match (got ${got.trim().length} chars, the worker has ${want.length})` }, 401);   // trimmed: a pasted secret often ends in a newline
+    }
     if (u.pathname === '/coins') return json(splitCoins(env.COINS));
     if (u.pathname === '/trades') return rec(env).fetch('https://rec/trades' + u.search);
     if (u.pathname === '/liveflow' || u.pathname.startsWith('/spicy/')) return rec(env).fetch('https://rec' + u.pathname + u.search);

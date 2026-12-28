@@ -36,7 +36,9 @@ How it stays alive:
 | `GET /coins` | yes | `["xyz:GOLD", ...]` |
 | `GET /trades?coin=xyz:GOLD&from=<ms>[&to=<ms>]` | yes | `text/csv`, lines `t,px,sz,b` (b: 1 buy, 0 sell), oldest first, at most 48 h, gzip when asked |
 
-The token goes in `Authorization: Bearer <TOKEN>`, or `?token=` for a quick look in a browser.
+The token goes in `Authorization: Bearer <TOKEN>`, or `?token=` for a quick look in a browser. MyTerminal signed in
+with Google sends its Firebase ID token there instead: the worker checks Google's signature, the project and, with the
+secret `ALLOW_EMAILS` (comma separated), who it is - nothing shared has to be built into the app.
 
 ## Env
 

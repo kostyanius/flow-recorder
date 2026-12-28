@@ -2,6 +2,7 @@
 #   npx wrangler login              (once)
 #   npx wrangler secret put TOKEN   (once: a long random string, the same one goes into MyTerminal)
 #   npx wrangler deploy
+#   npx wrangler secret put ALLOW_EMAILS   (optional: who may read with the app's Google sign-in, comma separated; empty: anyone signed in)
 name = "flow-recorder"
 main = "src/worker.js"
 compatibility_date = "2026-12-01"
