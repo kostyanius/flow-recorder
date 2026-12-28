@@ -270,3 +270,20 @@ test('recorder: recent trades from memory, the day budget, 503 when the recorder
   const out = await worker.fetch(new Request('https://w/health'), env2);
   assert.equal(out.status, 503); assert.match((await out.json()).why, /rows read/);
 });
+
+test('recorder: /liveflow gives QuantWheel to the subscriber only, Spicytrade to the others', async () => {
+  const { Recorder, default: worker } = await import('../src/worker.js');
+  globalThis.fetch = async () => ({ status: 101, webSocket: new FakeWS() });
+  const env = { COINS: 'xyz:GOLD', UNDS: 'QQQ', TOKEN: 'secret', ALLOW_EMAILS: 'me@x.com,friend@x.com' };
+  const r = new Recorder(fakeCtx(), env);
+  const t0 = Math.floor(Date.now() / 60000) * 60 - 120;
+  r.qw.S.bars.set('QQQ', [{ t: t0, cb: 10, cs: 0, pb: 0, ps: 5 }]); r.qw.S.at.QQQ = Date.now();
+  const me = await (await r.fetch(new Request('https://rec/liveflow?und=QQQ', { headers: { 'x-user': 'me@x.com' } }))).json();
+  assert.equal(me.src, 'qw'); assert.equal(me.signedIn, true); assert.equal(me.b.length, 1);
+  const fr = await (await r.fetch(new Request('https://rec/liveflow?und=QQQ', { headers: { 'x-user': 'friend@x.com' } }))).json();
+  assert.notEqual(fr.src, 'qw');
+  // the worker in front: the shared TOKEN never gets QuantWheel
+  const env2 = { ...env, REC: { idFromName: () => 'x', get: () => ({ fetch: (u, init) => r.fetch(new Request(u, init)) }) } };
+  const viaTok = await (await worker.fetch(new Request('https://w/liveflow?und=QQQ', { headers: { authorization: 'Bearer secret' } }), env2)).json();
+  assert.notEqual(viaTok.src, 'qw');
+});

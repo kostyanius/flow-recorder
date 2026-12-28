@@ -697,6 +697,77 @@ function createUsage(now = Date.now()) {
 }
 __name(createUsage, "createUsage");
 
+// src/qw.js
+var QW_URL = "https://quantwheel.com/api/v1/flows";
+function qwBucket(b) {
+  const t = Number(b[0]), c = Number(b[1]) || 0, p = Number(b[2]) || 0;
+  return { t: Math.floor(t / 60) * 60, cb: Math.max(c, 0), cs: Math.max(-c, 0), pb: Math.max(p, 0), ps: Math.max(-p, 0) };
+}
+__name(qwBucket, "qwBucket");
+function qwAllowed(env, email) {
+  const list = String(env.QW_EMAILS || String(env.ALLOW_EMAILS || "").split(",")[0] || "").toLowerCase().split(",").map((x) => x.trim()).filter(Boolean);
+  return !!email && list.includes(String(email).toLowerCase());
+}
+__name(qwAllowed, "qwAllowed");
+function createQw(env, fetchFn = (u, o) => fetch(u, o)) {
+  const S = { bars: /* @__PURE__ */ new Map(), asOf: {}, at: {}, err: "", polls: 0, fails: 0, slowTill: 0, busy: false, last: 0, written: {} };
+  async function poll(und) {
+    const r = await fetchFn(`${QW_URL}?symbol=${encodeURIComponent(und)}&resolution=1m`, { headers: { Authorization: "Bearer " + String(env.QW_KEY || "").trim(), Accept: "application/json" } });
+    if (r.status === 429) {
+      const ra = Number(r.headers && r.headers.get && r.headers.get("retry-after")) || 60;
+      S.slowTill = Date.now() + ra * 1e3;
+      throw new Error("QuantWheel 429, again in " + ra + " s");
+    }
+    if (!r.ok) throw new Error(`QuantWheel ${und}: HTTP ${r.status} ${(await r.text()).slice(0, 120)}`);
+    const j = await r.json(), bars = (Array.isArray(j.bars) ? j.bars : []).filter((b) => Array.isArray(b) && Number(b[0]) > 0);
+    S.bars.set(und, bars.map(qwBucket));
+    S.asOf[und] = Date.parse(j.asOf) || Date.now();
+    S.at[und] = Date.now();
+    return bars.length;
+  }
+  __name(poll, "poll");
+  async function round(unds, now = Date.now()) {
+    if (S.busy || now < S.slowTill || !String(env.QW_KEY || "").trim()) return;
+    S.busy = true;
+    S.last = now;
+    try {
+      const res = await Promise.allSettled(unds.map(poll));
+      const bad = res.find((x) => x.status === "rejected");
+      S.polls++;
+      if (bad) {
+        S.fails++;
+        S.err = String(bad.reason && bad.reason.message || bad.reason);
+      } else S.err = "";
+    } finally {
+      S.busy = false;
+    }
+  }
+  __name(round, "round");
+  const fresh = /* @__PURE__ */ __name((und, now = Date.now()) => !!S.bars.get(und) && now - (S.at[und] || 0) < 18e4, "fresh");
+  const since = /* @__PURE__ */ __name((und, t0) => (S.bars.get(und) || []).filter((b) => b.t >= t0), "since");
+  function toWrite(now = Date.now()) {
+    const out = [], cur = Math.floor(now / 6e4) * 60;
+    for (const [und, list] of S.bars) {
+      const w = S.written[und] || 0;
+      for (const b of list) if (b.t > w && b.t < cur - 60) out.push([und, b]);
+      const done = list.filter((b) => b.t < cur - 60);
+      if (done.length) S.written[und] = Math.max(w, done[done.length - 1].t);
+    }
+    return out;
+  }
+  __name(toWrite, "toWrite");
+  const state = /* @__PURE__ */ __name(() => ({
+    on: !!String(env.QW_KEY || "").trim(),
+    err: S.err || null,
+    polls: S.polls,
+    fails: S.fails,
+    lastSec: S.last ? Math.round((Date.now() - S.last) / 1e3) : null,
+    und: Object.fromEntries([...S.bars].map(([u, l]) => [u, { bars: l.length, lagSec: Math.round((Date.now() - (S.asOf[u] || 0)) / 1e3), last: l[l.length - 1] || null }]))
+  }), "state");
+  return { S, poll, round, fresh, since, toWrite, state };
+}
+__name(createQw, "createQw");
+
 // src/worker.js
 var HL_WS = "https://api.hyperliquid.xyz/ws";
 var TICK_MS = 3e4;
@@ -747,6 +818,7 @@ var Recorder = class extends DurableObject {
       this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", "spicy", JSON.stringify(this.spCfg.spicy || {}));
     }, "saveCfg"), fetchFn: /* @__PURE__ */ __name((u, o) => fetch(u, o), "fetchFn"), toolOrigin: null });
     this.lf = createLiveFlow(this.sp, nyDayOf);
+    this.qw = createQw(env);
     this.unds = String(env.UNDS || "QQQ,SPY,DIA,GLD").split(",").map((x) => x.trim().toUpperCase()).filter(Boolean);
     this.nfKeys = {};
     this.nf = createNetflow({ fetchFn: /* @__PURE__ */ __name((u, o) => fetch(u, o), "fetchFn"), keys: /* @__PURE__ */ __name(() => env.ALPACA_KEY_ID && env.ALPACA_SECRET ? { id: String(env.ALPACA_KEY_ID).trim(), secret: String(env.ALPACA_SECRET).trim() } : this.nfKeys, "keys") });
@@ -776,6 +848,7 @@ var Recorder = class extends DurableObject {
         const k = [...this.sql.exec("SELECT v FROM kv WHERE k = 'usage'")][0];
         if (k) this.usage.load(k.v);
       }
+      this.sql.exec("CREATE TABLE IF NOT EXISTS qflow (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))");
       this.sql.exec("CREATE TABLE IF NOT EXISTS lflow (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))");
       this.sql.exec("CREATE TABLE IF NOT EXISTS lflowd (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))");
       this.sql.exec("CREATE TABLE IF NOT EXISTS lmove (und TEXT NOT NULL, t INTEGER NOT NULL, d REAL, PRIMARY KEY (und, t))");
@@ -905,6 +978,11 @@ var Recorder = class extends DurableObject {
         this.lastFlush = now;
       }
       if (live && !this.sps.busy) this.ctx.waitUntil(this.spRound(now));
+      if (usSession(now) && this.qw.S && now - this.qw.S.last >= 29e3) this.ctx.waitUntil(this.qw.round(this.unds, now).then(() => {
+        for (const [und, b] of this.qw.toWrite()) this.sql.exec("INSERT OR REPLACE INTO qflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)", und, b.t, b.cb, b.cs, b.pb, b.ps);
+      }).catch((e) => {
+        this.qw.S.err = e.message;
+      }));
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else {
         try {
@@ -1172,9 +1250,17 @@ var Recorder = class extends DurableObject {
       const ok = quiet != null && quiet < 5 * 6e4;
       this.usage.flush();
       const usage = { day: this.usage.day, rowsRead: this.usage.read, readPct: Math.round(this.usage.read / 5e3) / 10, rowsWritten: this.usage.written, writePct: Math.round(this.usage.written / 100) / 10 };
-      return json({ ok, usage, dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1e3) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1e3), alarms: this.st.alarms, newRelic: this.st.nr || "not sent yet", fstats: { days: [...this.sql.exec("SELECT COUNT(DISTINCT day) AS n FROM fstats")][0]?.n || 0, pending: this.statsBack ? this.statsBack.length : null, err: this.st.statsErr || null }, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
+      return json({ ok, usage, quantwheel: this.qw.state(), dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1e3) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1e3), alarms: this.st.alarms, newRelic: this.st.nr || "not sent yet", fstats: { days: [...this.sql.exec("SELECT COUNT(DISTINCT day) AS n FROM fstats")][0]?.n || 0, pending: this.statsBack ? this.statsBack.length : null, err: this.st.statsErr || null }, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
     if (u.pathname === "/liveflow") {
+      {
+        const und2 = String(u.searchParams.get("und") || "").toUpperCase(), user = req.headers.get("x-user") || "";
+        if (this.qw.fresh(und2) && qwAllowed(this.env, user)) {
+          const from2 = Math.floor((Number(u.searchParams.get("from")) || nyDayStart(Date.now())) / 1e3), since2 = Math.floor(Number(u.searchParams.get("since")) || 0), f22 = since2 > from2 ? since2 : from2;
+          this.sps.watch[und2] = Date.now();
+          return json({ signedIn: true, src: "qw", err: null, at: this.qw.S.at[und2], day0: from2, part: f22 > from2, since: f22, b: this.qw.since(und2, f22), bd: [], mv: [] });
+        }
+      }
       if (this.budget() > BUDGET_HARD && !Number(u.searchParams.get("since"))) return this.refuse("the whole day of the live flow (only since= now)");
       const und = String(u.searchParams.get("und") || "").toUpperCase();
       if (!this.unds.includes(und)) return json({ error: "unknown und", unds: this.unds }, 404);
@@ -1267,9 +1353,10 @@ var worker_default = {
     const got = h.startsWith("Bearer ") ? h.slice(7) : u.searchParams.get("token") || "";
     const want = String(env.TOKEN || "").trim();
     if (!got) return json({ error: "token", why: "no token in the request" }, 401);
+    let user = "";
     if (looksJwt(got.trim())) {
       try {
-        await verifyFirebase(got.trim(), env);
+        user = (await verifyFirebase(got.trim(), env)).email || "";
       } catch (e) {
         return json({ error: "token", why: "sign-in: " + e.message }, 401);
       }
@@ -1279,7 +1366,8 @@ var worker_default = {
     }
     if (u.pathname === "/coins") return json(splitCoins(env.COINS));
     if (u.pathname === "/trades") return fw("https://rec/trades" + u.search);
-    if (u.pathname === "/liveflow" || u.pathname.startsWith("/spicy/")) return fw("https://rec" + u.pathname + u.search);
+    if (u.pathname === "/liveflow") return fw("https://rec/liveflow" + u.search, { headers: { "x-user": user } });
+    if (u.pathname.startsWith("/spicy/")) return fw("https://rec" + u.pathname + u.search);
     if (u.pathname === "/netflow" || u.pathname === "/netflow/state") return fw("https://rec" + u.pathname + u.search);
     if (u.pathname === "/stats" || u.pathname === "/stats/run") return fw("https://rec" + u.pathname + u.search);
     if (u.pathname === "/alpaca/keys") return fw("https://rec/alpaca/keys", { method: "POST", body: await req.text(), headers: { "content-type": "application/json" } });
@@ -1342,7 +1430,7 @@ var jsonError = /* @__PURE__ */ __name(async (request, env, _ctx, middlewareCtx)
 }, "jsonError");
 var middleware_miniflare3_json_error_default = jsonError;
 
-// .wrangler/tmp/bundle-5VBIAG/middleware-insertion-facade.js
+// .wrangler/tmp/bundle-1EUgM3/middleware-insertion-facade.js
 var __INTERNAL_WRANGLER_MIDDLEWARE__ = [
   middleware_ensure_req_body_drained_default,
   middleware_miniflare3_json_error_default
@@ -1374,7 +1462,7 @@ function __facade_invoke__(request, env, ctx, dispatch, finalMiddleware) {
 }
 __name(__facade_invoke__, "__facade_invoke__");
 
-// .wrangler/tmp/bundle-5VBIAG/middleware-loader.entry.ts
+// .wrangler/tmp/bundle-1EUgM3/middleware-loader.entry.ts
 var __Facade_ScheduledController__ = class ___Facade_ScheduledController__ {
   constructor(scheduledTime, cron, noRetry) {
     this.scheduledTime = scheduledTime;

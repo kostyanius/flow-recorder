@@ -39,6 +39,7 @@ import { createSpicy, createLiveFlow } from './spicy.js';   // the same file as 
 import { createNetflow, csvOfRows, NF_UNDS } from './netflow.js';
 import { verifyFirebase, looksJwt } from './fbauth.js';
 import { createUsage, FREE_READ } from './usage.js';
+import { createQw, qwAllowed } from './qw.js';
 
 const HL_WS = 'https://api.hyperliquid.xyz/ws';
 const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3;
@@ -86,6 +87,7 @@ export class Recorder extends DurableObject {
     this.spCfg = { spicy: {} };
     this.sp = createSpicy({ getCfg: () => this.spCfg, saveCfg: async () => { this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', 'spicy', JSON.stringify(this.spCfg.spicy || {})); }, fetchFn: (u, o) => fetch(u, o), toolOrigin: null });
     this.lf = createLiveFlow(this.sp, nyDayOf);
+    this.qw = createQw(env);   // QuantWheel's live flow (secret QW_KEY), the first source when it is fresh
     this.unds = String(env.UNDS || 'QQQ,SPY,DIA,GLD').split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
     // the options net flow by trade (Alpaca): keys from env or the kv table (sent by the app), the state per ETF
     this.nfKeys = {};
@@ -113,6 +115,7 @@ export class Recorder extends DurableObject {
       }
       this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
       { const k = [...this.sql.exec("SELECT v FROM kv WHERE k = 'usage'")][0]; if (k) this.usage.load(k.v); }
+      this.sql.exec('CREATE TABLE IF NOT EXISTS qflow (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
       this.sql.exec('CREATE TABLE IF NOT EXISTS lflow (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
       // the second way (the underlying's move taken off the option's price; MyTerminal compares both with the job)
       this.sql.exec('CREATE TABLE IF NOT EXISTS lflowd (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
@@ -204,6 +207,10 @@ export class Recorder extends DurableObject {
       // the trades: a row per coin every 30 s, also when the alarm comes every 10 s (the live flow in the session)
       if (!live || now - this.lastFlush >= TICK_MS - 1000) { this.flush(); this.lastFlush = now; }
       if (live && !this.sps.busy) this.ctx.waitUntil(this.spRound(now));
+      // QuantWheel: every 30 s in the session, its finished minutes written once
+      if (usSession(now) && this.qw.S && now - this.qw.S.last >= 29e3) this.ctx.waitUntil(this.qw.round(this.unds, now).then(() => {
+        for (const [und, b] of this.qw.toWrite()) this.sql.exec('INSERT OR REPLACE INTO qflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps);
+      }).catch((e) => { this.qw.S.err = e.message; }));
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else { try { this.ws.send('{"method":"ping"}'); } catch { this.connect(); } }
       if (now - this.lastNr >= 55e3) { this.lastNr = now; this.ctx.waitUntil(this.sendNr(now)); }
@@ -390,9 +397,16 @@ export class Recorder extends DurableObject {
       const ok = quiet != null && quiet < 5 * 60e3;
       this.usage.flush();
       const usage = { day: this.usage.day, rowsRead: this.usage.read, readPct: Math.round(this.usage.read / 5e3) / 10, rowsWritten: this.usage.written, writePct: Math.round(this.usage.written / 1e2) / 10 };
-      return json({ ok, usage, dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', fstats: { days: [...this.sql.exec('SELECT COUNT(DISTINCT day) AS n FROM fstats')][0]?.n || 0, pending: this.statsBack ? this.statsBack.length : null, err: this.st.statsErr || null }, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
+      return json({ ok, usage, quantwheel: this.qw.state(), dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', fstats: { days: [...this.sql.exec('SELECT COUNT(DISTINCT day) AS n FROM fstats')][0]?.n || 0, pending: this.statsBack ? this.statsBack.length : null, err: this.st.statsErr || null }, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
     if (u.pathname === '/liveflow') {
+      // QuantWheel first, for the subscriber only (x-user: the signed-in email the worker in front checked)
+      { const und = String(u.searchParams.get('und') || '').toUpperCase(), user = req.headers.get('x-user') || '';
+        if (this.qw.fresh(und) && qwAllowed(this.env, user)) {
+          const from = Math.floor((Number(u.searchParams.get('from')) || nyDayStart(Date.now())) / 1000), since = Math.floor(Number(u.searchParams.get('since')) || 0), f2 = since > from ? since : from;
+          this.sps.watch[und] = Date.now();
+          return json({ signedIn: true, src: 'qw', err: null, at: this.qw.S.at[und], day0: from, part: f2 > from, since: f2, b: this.qw.since(und, f2), bd: [], mv: [] });
+        } }
       if (this.budget() > BUDGET_HARD && !Number(u.searchParams.get('since'))) return this.refuse('the whole day of the live flow (only since= now)');
       const und = String(u.searchParams.get('und') || '').toUpperCase();
       if (!this.unds.includes(und)) return json({ error: 'unknown und', unds: this.unds }, 404);
@@ -472,8 +486,9 @@ export default {
     const want = String(env.TOKEN || '').trim();
     if (!got) return json({ error: 'token', why: 'no token in the request' }, 401);
     // the app's Google sign-in (a Firebase ID token): nothing shared built into the app; the old TOKEN still works
+    let user = '';
     if (looksJwt(got.trim())) {
-      try { await verifyFirebase(got.trim(), env); }
+      try { user = (await verifyFirebase(got.trim(), env)).email || ''; }
       catch (e) { return json({ error: 'token', why: 'sign-in: ' + e.message }, 401); }
     } else {
       if (!want) return json({ error: 'token', why: 'TOKEN is not set on this worker (npx wrangler secret put TOKEN)' }, 401);
@@ -481,7 +496,8 @@ export default {
     }
     if (u.pathname === '/coins') return json(splitCoins(env.COINS));
     if (u.pathname === '/trades') return fw('https://rec/trades' + u.search);
-    if (u.pathname === '/liveflow' || u.pathname.startsWith('/spicy/')) return fw('https://rec' + u.pathname + u.search);
+    if (u.pathname === '/liveflow') return fw('https://rec/liveflow' + u.search, { headers: { 'x-user': user } });
+    if (u.pathname.startsWith('/spicy/')) return fw('https://rec' + u.pathname + u.search);
     if (u.pathname === '/netflow' || u.pathname === '/netflow/state') return fw('https://rec' + u.pathname + u.search);
     if (u.pathname === '/stats' || u.pathname === '/stats/run') return fw('https://rec' + u.pathname + u.search);
     if (u.pathname === '/alpaca/keys') return fw('https://rec/alpaca/keys', { method: 'POST', body: await req.text(), headers: { 'content-type': 'application/json' } });
