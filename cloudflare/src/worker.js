@@ -88,10 +88,14 @@ export class Recorder extends DurableObject {
       this.sql.exec('CREATE INDEX IF NOT EXISTS chunks_coin_t ON chunks (coin, t1)');
       // the ids of the last 10 min: a restart does not write those trades twice
       const since = Date.now() - 10 * 60e3;
-      for (const r of this.sql.exec('SELECT coin, data FROM chunks WHERE t1 >= ?', since)) {
-        let s = this.seen.get(r.coin);
-        if (!s) this.seen.set(r.coin, s = new Set());
-        for (const x of parseChunk(r.data)) if (x.tid) s.add(x.tid);
+      // per coin, through the (coin, t1) index: "t1 >= ?" alone scanned the whole table on every restart - millions of
+      // Durable Object rows_read a day once the long-kept coins had grown (the free plan: 5 M a day)
+      for (const coin of this.coins) {
+        for (const r of this.sql.exec('SELECT data FROM chunks WHERE coin = ? AND t1 >= ?', coin, since)) {
+          let s = this.seen.get(coin);
+          if (!s) this.seen.set(coin, s = new Set());
+          for (const x of parseChunk(r.data)) if (x.tid) s.add(x.tid);
+        }
       }
       this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
       this.sql.exec('CREATE TABLE IF NOT EXISTS lflow (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
@@ -339,8 +343,13 @@ export class Recorder extends DurableObject {
     }
     if (u.pathname === '/health') {
       const quiet = this.st.lastMsg ? Date.now() - this.st.lastMsg : null;
-      // (the per-coin count scans the whole trades table: at most once an hour)
-      if (!this.hRows || Date.now() - this.hRows.at > 3600e3) this.hRows = { at: Date.now(), rows: [...this.sql.exec('SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin')] };
+      // (the per-coin count scans the whole trades table: once a day, kept in kv so a restart does not count again -
+      // hourly and after every restart it was a big part of the free plan's 5 M rows_read a day)
+      if (!this.hRows) { try { const k = [...this.sql.exec("SELECT v FROM kv WHERE k = 'hrows'")][0]; if (k) this.hRows = JSON.parse(k.v); } catch (e) { /* none yet */ } }
+      if (!this.hRows || Date.now() - this.hRows.at > 24 * 3600e3) {
+        this.hRows = { at: Date.now(), rows: [...this.sql.exec('SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin')] };
+        this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', 'hrows', JSON.stringify(this.hRows));
+      }
       const rows = this.hRows.rows;
       const ok = quiet != null && quiet < 5 * 60e3;
       return json({ ok, dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', fstats: { days: [...this.sql.exec('SELECT COUNT(DISTINCT day) AS n FROM fstats')][0]?.n || 0, pending: this.statsBack ? this.statsBack.length : null, err: this.st.statsErr || null }, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
