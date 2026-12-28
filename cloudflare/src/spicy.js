@@ -139,6 +139,17 @@ export function createSpicy({ getCfg, saveCfg: save, fetchFn, authFetch = fetchF
 // Its premium (volume x mid x 100) goes into 1-minute buckets { t, cb, cs, pb, ps } like the job's netflow.csv.
 const NY = 'America/New_York';
 const occ = (s) => { const m = /^(\S+)\s*(\d{6})([CP])(\d{8})$/.exec(String(s || '').trim()); return m ? `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4)}|${m[3]}|${Number(m[4]) / 1000}` : ''; };
+// (Dec 2026) Spicytrade renamed its tools: find_option_contracts -> read_options, read_instrument_quotes -> read_market
+// (the same arguments and answers); the old names are tried when the new ones are not there (an older server)
+const TOOLS = { opts: ['read_options', 'find_option_contracts'], quotes: ['read_market', 'read_instrument_quotes'] };
+async function callTool(sp, kind, args) {
+  let err;
+  for (const name of TOOLS[kind]) {
+    try { return await sp.call(name, kind === 'quotes' && args.symbols && name === 'read_market' ? { ...args, include: ['quotes'] } : args); }
+    catch (e) { err = e; if (!/not found|unknown tool/i.test(e.message || '')) throw e; }
+  }
+  throw err;
+}
 export function createLiveFlow(sp, nyDayOf) {
   const U = new Map();
   async function poll(und) {
@@ -146,21 +157,21 @@ export function createLiveFlow(sp, nyDayOf) {
     const day = nyDayOf(Date.now() / 1000);
     if (!s || s.day !== day) { s = { day, exps: null, prev: new Map(), buckets: new Map(), bucketsD: new Map(), moves: new Map() }; U.set(und, s); }
     if (!s.exps) {
-      const r = await sp.call('find_option_contracts', { underlying: und });
+      const r = await callTool(sp, 'opts', { underlying: und });
       const today = new Date((day * 86400 + 43200) * 1000).toISOString().slice(0, 10);
       s.exps = (r.expirationDates || []).filter(d => d >= today).slice(0, 2);
       if (!s.exps.length) throw new Error(und + ': no expirations');
     }
-    const q = await sp.call('read_instrument_quotes', { symbols: [und] }), u = (q.quotes || [])[0] || {};
+    const q = await callTool(sp, 'quotes', { symbols: [und] }), u = (q.quotes || [])[0] || {};
     const spot = Number(u.mid || u.price || ((Number(u.bid) + Number(u.ask)) / 2));
     if (!(spot > 0)) throw new Error(und + ': no price');
     // the calls of one look side by side, not one after another (0.99.277: six calls in a row per ETF, a round of four
     // ETFs took most of a minute - the recorder looked once a minute instead of every 10 s)
     const cons = [];
-    for (const r of await Promise.all(s.exps.map(e => sp.call('find_option_contracts', { underlying: und, expiry: e, nearStrike: spot })))) for (const c of r.contracts || []) cons.push(c);
+    for (const r of await Promise.all(s.exps.map(e => callTool(sp, 'opts', { underlying: und, expiry: e, nearStrike: spot })))) for (const c of r.contracts || []) cons.push(c);
     const mids = new Map(), parts = [];
     for (let i = 0; i < cons.length; i += 40) parts.push(cons.slice(i, i + 40).map(c => ({ underlying: und, expiry: c.expirationDate, optionType: c.optionType, strike: c.strikePrice })));
-    for (const r of await Promise.all(parts.map(part => sp.call('read_instrument_quotes', { contracts: part })))) {
+    for (const r of await Promise.all(parts.map(part => callTool(sp, 'quotes', { contracts: part })))) {
       for (const x of r.quotes || []) { const k = occ(x.symbol), m = Number(x.mid) || (Number(x.bid) + Number(x.ask)) / 2; if (k && m > 0) mids.set(k, m); }
     }
     // the minute of the middle of the window since the last look (0.99.269: it was labelled with the minute of the look,

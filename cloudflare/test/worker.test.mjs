@@ -99,8 +99,8 @@ test('recorder: Spicytrade live flow - sign-in through it, looks, buckets served
       assert.equal(o.headers.Origin, undefined);   // a server: no Origin (spicy.trade refuses any)
       const b = JSON.parse(o.body), a = b.params?.arguments || {};
       const res = (x) => ok('data: ' + JSON.stringify({ jsonrpc: '2.0', id: b.id, result: { structuredContent: x } }));
-      if (b.params.name === 'find_option_contracts' && !a.expiry) return res({ expirationDates: ['2026-12-21'] });
-      if (b.params.name === 'find_option_contracts') return res({ contracts: [{ expirationDate: '2026-12-21', optionType: 'C', strikePrice: 600, volume: vol, sharesPerContract: 100 }] });
+      if (b.params.name === 'read_options' && !a.expiry) return res({ expirationDates: ['2026-12-21'] });
+      if (b.params.name === 'read_options') return res({ contracts: [{ expirationDate: '2026-12-21', optionType: 'C', strikePrice: 600, volume: vol, sharesPerContract: 100 }] });
       if (a.symbols) return res({ quotes: [{ mid: 600 }] });
       return res({ quotes: [{ symbol: 'QQQ   261221C00600000', mid }] });
     };
