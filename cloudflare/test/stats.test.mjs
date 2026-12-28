@@ -31,6 +31,16 @@ test('agreement and the price prediction per source', () => {
   assert.equal(sum.QQQ.days, 2); assert.equal(sum.QQQ.agree.hl_sp.m1, 0); assert.ok(sum.QQQ.pred.hl.h15.hit > 60);
 });
 
+test('QuantWheel beside Spicytrade: how often they agree (MyTerminal 0.99.512)', () => {
+  const src = session();
+  src.qw = src.sp.map((r, i) => (i % 4 ? { ...r } : { ...r, cb: r.pb, pb: r.cb }));   // 3 minutes of 4 the same as Spicytrade
+  const s = dayStats(src, day0);
+  assert.equal(s.n.qw, 390);
+  assert.equal(s.agree.sp_qw.m1.n, 390); assert.ok(Math.abs(s.agree.sp_qw.m1.same / 390 - 0.75) < 0.01);
+  assert.ok(s.agree.qw_al && s.agree.hl_qw && s.pred.qw);
+  assert.ok(Math.abs(sumStats([{ und: 'DIA', s }]).DIA.agree.sp_qw.m1 - 75) < 1);
+});
+
 test('recorder: /stats/run over the stored day, /stats sums it', async () => {
   const { Recorder } = await import('../src/worker.js');
   const db = new DatabaseSync(':memory:');

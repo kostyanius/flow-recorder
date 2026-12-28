@@ -356,8 +356,9 @@ export class Recorder extends DurableObject {
       if (coin) for (const r of this.sql.exec('SELECT data FROM chunks WHERE coin = ? AND t1 >= ? AND t0 < ? ORDER BY t0', coin, a, b)) for (const x of parseChunk(r.data)) if (x.t >= a && x.t < b) hl.push(x);
       const sp = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflow WHERE und = ? AND t >= ? AND t < ?', und, day0, day0 + 86400)];
       const al = [...this.sql.exec('SELECT t, spot, cb, cs, pb, ps FROM nflow WHERE und = ? AND t >= ? AND t < ?', und, day0, day0 + 86400)];
-      const st = dayStats({ hl, sp, al }, day0);
-      if (!st.n.hl && !st.n.sp && !st.n.al) continue;
+      const qw = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM qflow WHERE und = ? AND t >= ? AND t < ?', und, day0, day0 + 86400)];
+      const st = dayStats({ hl, sp, al, qw }, day0);
+      if (!st.n.hl && !st.n.sp && !st.n.al && !st.n.qw) continue;
       this.sql.exec('INSERT OR REPLACE INTO fstats (day, und, s) VALUES (?, ?, ?)', day, und, JSON.stringify(st));
       out[und] = st;
     }

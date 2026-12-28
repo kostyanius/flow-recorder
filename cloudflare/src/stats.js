@@ -43,21 +43,22 @@ function predict(net, px, h) {
   }
   return { n, hit, bp: +bp.toFixed(2) };
 }
-// one ETF, one day: { hl: trades, sp: rows, al: rows (with spot) }, day0: the NY day's start (s)
+// one ETF, one day: { hl: trades, sp: rows, al: rows (with spot), qw: rows (QuantWheel's flow by trade, MyTerminal 0.99.512) }, day0: the NY day's start (s)
+const SRC = ['hl', 'sp', 'al', 'qw'];
 export function dayStats(src, day0) {
   const H = src.hl ? hlByMinute(src.hl, day0) : { net: new Map(), px: new Map() };
-  const S = { hl: H.net, sp: netByMinute(src.sp || [], day0), al: netByMinute(src.al || [], day0) };
+  const S = { hl: H.net, sp: netByMinute(src.sp || [], day0), al: netByMinute(src.al || [], day0), qw: netByMinute(src.qw || [], day0) };
   const px = new Map(H.px);
   if (!px.size) for (const r of src.al || []) if (r.spot > 0) px.set(Math.floor((r.t - day0) / 60), r.spot);
   const inSess = (m) => [...m.keys()].filter(k => k >= OPEN && k < CLOSE).length;
   const out = { n: {}, agree: {}, pred: {} };
-  for (const k of ['hl', 'sp', 'al']) out.n[k] = inSess(S[k]);
-  for (const [a, b] of [['hl', 'sp'], ['hl', 'al'], ['sp', 'al']]) {
+  for (const k of SRC) out.n[k] = inSess(S[k]);
+  for (const [a, b] of [['hl', 'sp'], ['hl', 'al'], ['sp', 'al'], ['sp', 'qw'], ['qw', 'al'], ['hl', 'qw']]) {
     if (!out.n[a] || !out.n[b]) continue;
     const sess = (m) => new Map([...m].filter(([k]) => k >= OPEN && k < CLOSE));
     out.agree[a + '_' + b] = { m1: agree(sess(S[a]), sess(S[b]), 1), m5: agree(sess(S[a]), sess(S[b]), 5) };
   }
-  for (const k of ['hl', 'sp', 'al']) if (out.n[k] >= 60 && px.size) out.pred[k] = { h15: predict(S[k], px, 15), h30: predict(S[k], px, 30) };
+  for (const k of SRC) if (out.n[k] >= 60 && px.size) out.pred[k] = { h15: predict(S[k], px, 15), h30: predict(S[k], px, 30) };
   return out;
 }
 // the days' stats summed: { und: { agree: { pair: { m1: %, m5: %, n } }, pred: { src: { h15: { hit %, n, bp }, h30 } }, days } }
