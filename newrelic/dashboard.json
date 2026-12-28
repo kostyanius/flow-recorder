@@ -1,0 +1,154 @@
+{
+ "name": "flow-recorder: Cloudflare limits",
+ "description": "Durable Object SQL rows read / written against the Workers Free plan (5 M read, 100 k written a UTC day)",
+ "permissions": "PUBLIC_READ_WRITE",
+ "pages": [
+  {
+   "name": "Limits",
+   "widgets": [
+    {
+     "title": "Today, % of the free day (read / written)",
+     "layout": {
+      "column": 1,
+      "row": 1,
+      "width": 4,
+      "height": 3
+     },
+     "visualization": {
+      "id": "viz.billboard"
+     },
+     "rawConfiguration": {
+      "nrqlQueries": [
+       {
+        "accountIds": [
+         8614199
+        ],
+        "query": "SELECT latest(dayReadPct) AS 'Rows read, %', latest(dayWritePct) AS 'Rows written, %', latest(dayRowsRead) AS 'Rows read', latest(dayRowsWritten) AS 'Rows written' FROM FlowRecorderUsage SINCE 30 minutes ago"
+       }
+      ],
+      "thresholds": [
+       {
+        "alertSeverity": "WARNING",
+        "value": 60
+       },
+       {
+        "alertSeverity": "CRITICAL",
+        "value": 85
+       }
+      ]
+     }
+    },
+    {
+     "title": "Day so far, % of the free plan",
+     "layout": {
+      "column": 5,
+      "row": 1,
+      "width": 8,
+      "height": 3
+     },
+     "visualization": {
+      "id": "viz.line"
+     },
+     "rawConfiguration": {
+      "nrqlQueries": [
+       {
+        "accountIds": [
+         8614199
+        ],
+        "query": "SELECT latest(dayReadPct) AS 'read %', latest(dayWritePct) AS 'written %' FROM FlowRecorderUsage TIMESERIES 10 minutes SINCE 1 day ago"
+       }
+      ]
+     }
+    },
+    {
+     "title": "Rows read a minute, by query",
+     "layout": {
+      "column": 1,
+      "row": 4,
+      "width": 8,
+      "height": 4
+     },
+     "visualization": {
+      "id": "viz.area"
+     },
+     "rawConfiguration": {
+      "nrqlQueries": [
+       {
+        "accountIds": [
+         8614199
+        ],
+        "query": "SELECT sum(rowsRead) FROM FlowRecorderQuery FACET q TIMESERIES 5 minutes SINCE 6 hours ago LIMIT 10"
+       }
+      ]
+     }
+    },
+    {
+     "title": "Top queries today (rows read)",
+     "layout": {
+      "column": 9,
+      "row": 4,
+      "width": 4,
+      "height": 4
+     },
+     "visualization": {
+      "id": "viz.table"
+     },
+     "rawConfiguration": {
+      "nrqlQueries": [
+       {
+        "accountIds": [
+         8614199
+        ],
+        "query": "SELECT sum(rowsRead) AS 'rows read', sum(rowsWritten) AS 'rows written', sum(calls) AS calls FROM FlowRecorderQuery FACET q SINCE today LIMIT 15"
+       }
+      ]
+     }
+    },
+    {
+     "title": "Rows written a minute, by query",
+     "layout": {
+      "column": 1,
+      "row": 8,
+      "width": 8,
+      "height": 3
+     },
+     "visualization": {
+      "id": "viz.area"
+     },
+     "rawConfiguration": {
+      "nrqlQueries": [
+       {
+        "accountIds": [
+         8614199
+        ],
+        "query": "SELECT sum(rowsWritten) FROM FlowRecorderQuery FACET q TIMESERIES 5 minutes SINCE 6 hours ago LIMIT 10"
+       }
+      ]
+     }
+    },
+    {
+     "title": "Recorder alive (last minute)",
+     "layout": {
+      "column": 9,
+      "row": 8,
+      "width": 4,
+      "height": 3
+     },
+     "visualization": {
+      "id": "viz.billboard"
+     },
+     "rawConfiguration": {
+      "nrqlQueries": [
+       {
+        "accountIds": [
+         8614199
+        ],
+        "query": "SELECT latest(ok) AS 'socket ok', latest(quietSec) AS 'quiet, s', latest(connects) AS connects FROM FlowRecorder SINCE 10 minutes ago"
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

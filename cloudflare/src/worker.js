@@ -38,6 +38,7 @@ import { parseChunk, chunkOf, tradeOf, csvOf, splitCoins, nyDayOf, usSession, ny
 import { createSpicy, createLiveFlow } from './spicy.js';   // the same file as MyTerminal's www/js/spicy.js
 import { createNetflow, csvOfRows, NF_UNDS } from './netflow.js';
 import { verifyFirebase, looksJwt } from './fbauth.js';
+import { createUsage } from './usage.js';
 
 const HL_WS = 'https://api.hyperliquid.xyz/ws';
 const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3;
@@ -63,7 +64,9 @@ export class Recorder extends DurableObject {
     // real buying or not; BTC / ETH are huge and their history is on Binance: KEEP_HOURS for them)
     this.longCoins = new Set(String(env.LONG_COINS ?? 'xyz:GOLD,xyz:SILVER,xyz:XYZ100,xyz:SP500').split(',').map(x => x.trim()).filter(Boolean));
     this.dbMax = (Number(env.DB_MAX_GB) || 4) * 1e9;   // the Free plan has 5 GB per account: the oldest go first above this
-    this.sql = ctx.storage.sql;
+    // (usage.js) every query's rows read / written counted against the free plan's day, to New Relic each minute
+    this.usage = createUsage();
+    this.sql = this.usage.wrap(ctx.storage.sql);
     this.ws = null;
     this.buf = new Map();       // coin -> trades not written yet
     this.seen = new Map();      // coin -> recent trade ids (Hyperliquid repeats the last trades on every subscribe)
@@ -98,6 +101,7 @@ export class Recorder extends DurableObject {
         }
       }
       this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+      { const k = [...this.sql.exec("SELECT v FROM kv WHERE k = 'usage'")][0]; if (k) this.usage.load(k.v); }
       this.sql.exec('CREATE TABLE IF NOT EXISTS lflow (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
       // the second way (the underlying's move taken off the option's price; MyTerminal compares both with the job)
       this.sql.exec('CREATE TABLE IF NOT EXISTS lflowd (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
@@ -280,6 +284,8 @@ export class Recorder extends DurableObject {
 
   // the minute's state to New Relic; never breaks the recorder
   async sendNr(now) {
+    const us = this.usage.take(now);
+    if (now - this.usage.savedAt > 600e3) { this.usage.savedAt = now; this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', 'usage', this.usage.dump()); }
     const key = (this.env.NR_LICENSE_KEY || '').trim();
     if (!key) { this.st.nr = 'no NR_LICENSE_KEY'; return; }
     const region = (this.env.NR_REGION || '').trim().toUpperCase() || (key.toLowerCase().startsWith('eu') ? 'EU' : 'US');
@@ -296,6 +302,10 @@ export class Recorder extends DurableObject {
       this.nrPrev[coin] = pc.trades;
       events.push({ eventType: 'FlowRecorderCoin', timestamp: ts, coin, trades: Math.max(0, d), lastTradeSec: pc.last ? Math.round((now - pc.last) / 1000) : -1 });
     }
+    // the minute's Durable Object SQL use: the totals and the day against the free plan, then the queries that read most
+    events.push({ eventType: 'FlowRecorderUsage', timestamp: ts, rowsRead: us.rowsRead, rowsWritten: us.rowsWritten, day: us.day,
+      dayRowsRead: us.dayRowsRead, dayRowsWritten: us.dayRowsWritten, dayReadPct: us.dayReadPct, dayWritePct: us.dayWritePct });
+    for (const x of us.per.slice(0, 10)) events.push({ eventType: 'FlowRecorderQuery', timestamp: ts, ...x });
     try {
       const r = await fetch(`https://${host}/v1/accounts/events`, { method: 'POST', headers: { 'content-type': 'application/json', 'Api-Key': key }, body: JSON.stringify(events) });
       this.st.nr = `${new Date(now).toISOString()} ${region} HTTP ${r.status}${r.ok ? '' : ' ' + (await r.text()).slice(0, 200)}`;
@@ -352,7 +362,9 @@ export class Recorder extends DurableObject {
       }
       const rows = this.hRows.rows;
       const ok = quiet != null && quiet < 5 * 60e3;
-      return json({ ok, dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', fstats: { days: [...this.sql.exec('SELECT COUNT(DISTINCT day) AS n FROM fstats')][0]?.n || 0, pending: this.statsBack ? this.statsBack.length : null, err: this.st.statsErr || null }, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
+      this.usage.flush();
+      const usage = { day: this.usage.day, rowsRead: this.usage.read, readPct: Math.round(this.usage.read / 5e3) / 10, rowsWritten: this.usage.written, writePct: Math.round(this.usage.written / 1e2) / 10 };
+      return json({ ok, usage, dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', fstats: { days: [...this.sql.exec('SELECT COUNT(DISTINCT day) AS n FROM fstats')][0]?.n || 0, pending: this.statsBack ? this.statsBack.length : null, err: this.st.statsErr || null }, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
     if (u.pathname === '/liveflow') {
       const und = String(u.searchParams.get('und') || '').toUpperCase();
