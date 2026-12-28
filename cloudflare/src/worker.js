@@ -38,10 +38,14 @@ import { parseChunk, chunkOf, tradeOf, csvOf, splitCoins, nyDayOf, usSession, ny
 import { createSpicy, createLiveFlow } from './spicy.js';   // the same file as MyTerminal's www/js/spicy.js
 import { createNetflow, csvOfRows, NF_UNDS } from './netflow.js';
 import { verifyFirebase, looksJwt } from './fbauth.js';
-import { createUsage } from './usage.js';
+import { createUsage, FREE_READ } from './usage.js';
 
 const HL_WS = 'https://api.hyperliquid.xyz/ws';
 const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3;
+// the last MEM_MS of every coin also in memory: /trades inside it reads no rows (the live tails of every device, the
+// recent big trades); the day's budget of rows read: past BUDGET_SOFT of the free 5 M the history reads are refused,
+// past BUDGET_HARD everything but the recording and the live options flow - the recording never stops
+const MEM_MS = 2 * 3600e3, BUDGET_SOFT = 0.7, BUDGET_HARD = 0.9;
 const NF_KEEP = 400 * 86400e3, NF_DELAY = 905;   // the net flow: kept 400 days; the free plan: nothing of the last 15 min
 const SP_FAST = 10e3, SP_SLOW = 30e3, SP_WATCH = 120e3, LF_KEEP = 120 * 86400e3;   // (120 days: the app's tester tries the live flow as it was)
 
@@ -69,6 +73,8 @@ export class Recorder extends DurableObject {
     this.sql = this.usage.wrap(ctx.storage.sql);
     this.ws = null;
     this.buf = new Map();       // coin -> trades not written yet
+    this.mem = new Map();       // coin -> the trades of the last MEM_MS, written or not, oldest first
+    this.memFrom = new Map();   // coin -> from when mem is complete (ms)
     this.seen = new Map();      // coin -> recent trade ids (Hyperliquid repeats the last trades on every subscribe)
     this.st = { connects: 0, lastMsg: 0, lastOpen: 0, lastError: '', alarms: 0, started: Date.now(), perCoin: {} };
     this.lastPrune = 0;
@@ -93,12 +99,17 @@ export class Recorder extends DurableObject {
       const since = Date.now() - 10 * 60e3;
       // per coin, through the (coin, t1) index: "t1 >= ?" alone scanned the whole table on every restart - millions of
       // Durable Object rows_read a day once the long-kept coins had grown (the free plan: 5 M a day)
+      // the same look fills the memory of the last MEM_MS (a few hundred rows a coin, once per restart)
+      const memSince = Date.now() - MEM_MS;
       for (const coin of this.coins) {
-        for (const r of this.sql.exec('SELECT data FROM chunks WHERE coin = ? AND t1 >= ?', coin, since)) {
+        const m = [];
+        for (const r of this.sql.exec('SELECT data FROM chunks WHERE coin = ? AND t1 >= ? ORDER BY t0', coin, memSince)) {
           let s = this.seen.get(coin);
           if (!s) this.seen.set(coin, s = new Set());
-          for (const x of parseChunk(r.data)) if (x.tid) s.add(x.tid);
+          for (const x of parseChunk(r.data)) { if (x.t >= since && x.tid) s.add(x.tid); if (x.t >= memSince) m.push(x); }
         }
+        m.sort((a, b) => a.t - b.t);
+        this.mem.set(coin, m); this.memFrom.set(coin, memSince);
       }
       this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
       { const k = [...this.sql.exec("SELECT v FROM kv WHERE k = 'usage'")][0]; if (k) this.usage.load(k.v); }
@@ -167,9 +178,23 @@ export class Recorder extends DurableObject {
       if (!list.length) continue;
       const c = chunkOf(list);
       this.sql.exec('INSERT INTO chunks (coin, t0, t1, n, data) VALUES (?, ?, ?, ?, ?)', coin, c.t0, c.t1, c.n, c.data);
+      this.memAdd(coin, list);
     }
     this.buf.clear();
   }
+  memAdd(coin, list) {
+    let m = this.mem.get(coin);
+    if (!m) { this.mem.set(coin, m = []); this.memFrom.set(coin, Date.now()); }
+    for (const x of list) m.push(x);
+    m.sort((a, b) => a.t - b.t);
+    const cut = Date.now() - MEM_MS;
+    let i = 0; while (i < m.length && m[i].t < cut) i++;
+    if (i) m.splice(0, i);
+    if ((this.memFrom.get(coin) || 0) < cut) this.memFrom.set(coin, cut);
+  }
+  // the day's rows read against the free plan, 0..1 (now, the cursors so far counted)
+  budget() { this.usage.flush(); return this.usage.read / FREE_READ; }
+  refuse(why) { return json({ error: 'budget', why: `the recorder saves its free daily rows read (${Math.round(this.budget() * 100)} % used): ${why}; again after 00:00 UTC` }, 429); }
 
   async alarm() {
     const now = Date.now();
@@ -334,6 +359,7 @@ export class Recorder extends DurableObject {
 
   async fetch(req) {
     const u = new URL(req.url);
+    if ((u.pathname === '/stats' || u.pathname === '/stats/run') && this.budget() > BUDGET_SOFT) return this.refuse('the flow source statistics');
     if (u.pathname === '/stats') {
       const days = Math.max(1, Math.min(400, Number(u.searchParams.get('days')) || 30));
       const rows = [...this.sql.exec('SELECT day, und, s FROM fstats ORDER BY day DESC')].map(r => ({ day: r.day, und: r.und, s: JSON.parse(r.s) }));
@@ -356,7 +382,7 @@ export class Recorder extends DurableObject {
       // (the per-coin count scans the whole trades table: once a day, kept in kv so a restart does not count again -
       // hourly and after every restart it was a big part of the free plan's 5 M rows_read a day)
       if (!this.hRows) { try { const k = [...this.sql.exec("SELECT v FROM kv WHERE k = 'hrows'")][0]; if (k) this.hRows = JSON.parse(k.v); } catch (e) { /* none yet */ } }
-      if (!this.hRows || Date.now() - this.hRows.at > 24 * 3600e3) {
+      if (!this.hRows || (Date.now() - this.hRows.at > 24 * 3600e3 && this.budget() < BUDGET_SOFT)) {
         this.hRows = { at: Date.now(), rows: [...this.sql.exec('SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin')] };
         this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', 'hrows', JSON.stringify(this.hRows));
       }
@@ -367,6 +393,7 @@ export class Recorder extends DurableObject {
       return json({ ok, usage, dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1000) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1000), alarms: this.st.alarms, newRelic: this.st.nr || 'not sent yet', fstats: { days: [...this.sql.exec('SELECT COUNT(DISTINCT day) AS n FROM fstats')][0]?.n || 0, pending: this.statsBack ? this.statsBack.length : null, err: this.st.statsErr || null }, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
     if (u.pathname === '/liveflow') {
+      if (this.budget() > BUDGET_HARD && !Number(u.searchParams.get('since'))) return this.refuse('the whole day of the live flow (only since= now)');
       const und = String(u.searchParams.get('und') || '').toUpperCase();
       if (!this.unds.includes(und)) return json({ error: 'unknown und', unds: this.unds }, 404);
       this.sps.watch[und] = Date.now();
@@ -381,8 +408,10 @@ export class Recorder extends DurableObject {
       const sp = this.spicyState();
       return json({ signedIn: sp.signedIn, err: sp.err, at: sp.lastOk, day0: from, part: f2 > from, since: f2, b, bd, mv });
     }
+    if (u.pathname === '/nftick' && this.budget() > BUDGET_HARD) return json({ skipped: 'budget' });
     if (u.pathname === '/nftick') { const r = await this.nfRound().catch(e => ({ error: e.message })); return json(r); }
     if (u.pathname === '/netflow') {
+      if (this.budget() > BUDGET_SOFT) return this.refuse('the net flow history');
       const now = Date.now(), from = Math.floor((Number(u.searchParams.get('from')) || now - 6 * 86400e3) / 1000), to = Math.floor((Number(u.searchParams.get('to')) || now + 86400e3) / 1000);
       const rows = [...this.sql.exec('SELECT und, t, spot, cb, cs, pb, ps, cv, pv, n FROM nflow WHERE t >= ? AND t < ? ORDER BY t, und', from, to)];
       return new Response(csvOfRows(rows), { headers: { 'content-type': 'text/csv', ...cors } });
@@ -407,9 +436,16 @@ export class Recorder extends DurableObject {
     if (u.pathname === '/trades') {
       const coin = u.searchParams.get('coin') || '';
       if (!this.coins.includes(coin)) return json({ error: 'unknown coin', coins: this.coins }, 404);
-      this.flush();
       const now = Date.now(), to = Math.min(Number(u.searchParams.get('to')) || now, now);
       const from = Math.max(Number(u.searchParams.get('from')) || to - 24 * 3600e3, to - MAX_SPAN);
+      // inside the memory: no rows read, nothing written early (the trades not written yet come from the buffer)
+      if (this.memFrom.has(coin) && from >= this.memFrom.get(coin)) {
+        const out = (this.mem.get(coin) || []).concat(this.buf.get(coin) || []).filter(x => x.t >= from && x.t < to);
+        out.sort((a, b) => a.t - b.t);
+        return new Response(csvOf(out), { headers: { 'content-type': 'text/csv', 'x-from': 'memory', ...cors } });
+      }
+      if (this.budget() > BUDGET_SOFT) return this.refuse('trades older than ' + Math.round(MEM_MS / 3600e3) + ' h');
+      this.flush();
       const out = [];
       for (const r of this.sql.exec('SELECT data FROM chunks WHERE coin = ? AND t1 >= ? AND t0 < ? ORDER BY t0', coin, from, to)) {
         for (const x of parseChunk(r.data)) if (x.t >= from && x.t < to) out.push(x);
@@ -426,9 +462,11 @@ const rec = (env) => env.REC.get(env.REC.idFromName('rec'));
 export default {
   async fetch(req, env) {
     const u = new URL(req.url);
+    // the recorder out (the free plan's daily limit hit, a restart): a plain 503 with the reason, not Cloudflare's 1101
+    const fw = (path, init) => rec(env).fetch(path, init).catch((e) => json({ error: 'recorder unavailable', why: String((e && e.message) || e) }, 503));
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     if (req.method !== 'GET' && !(req.method === 'POST' && u.pathname === '/alpaca/keys')) return json({ error: 'GET only' }, 405);
-    if (u.pathname === '/health') return rec(env).fetch('https://rec/health');
+    if (u.pathname === '/health') return fw('https://rec/health');
     const h = req.headers.get('authorization') || '';
     const got = h.startsWith('Bearer ') ? h.slice(7) : (u.searchParams.get('token') || '');
     const want = String(env.TOKEN || '').trim();
@@ -442,18 +480,18 @@ export default {
       if (!sameToken(got.trim(), want)) return json({ error: 'token', why: `the token does not match (got ${got.trim().length} chars, the worker has ${want.length})` }, 401);   // trimmed: a pasted secret often ends in a newline
     }
     if (u.pathname === '/coins') return json(splitCoins(env.COINS));
-    if (u.pathname === '/trades') return rec(env).fetch('https://rec/trades' + u.search);
-    if (u.pathname === '/liveflow' || u.pathname.startsWith('/spicy/')) return rec(env).fetch('https://rec' + u.pathname + u.search);
-    if (u.pathname === '/netflow' || u.pathname === '/netflow/state') return rec(env).fetch('https://rec' + u.pathname + u.search);
-    if (u.pathname === '/stats' || u.pathname === '/stats/run') return rec(env).fetch('https://rec' + u.pathname + u.search);
-    if (u.pathname === '/alpaca/keys') return rec(env).fetch('https://rec/alpaca/keys', { method: 'POST', body: await req.text(), headers: { 'content-type': 'application/json' } });
+    if (u.pathname === '/trades') return fw('https://rec/trades' + u.search);
+    if (u.pathname === '/liveflow' || u.pathname.startsWith('/spicy/')) return fw('https://rec' + u.pathname + u.search);
+    if (u.pathname === '/netflow' || u.pathname === '/netflow/state') return fw('https://rec' + u.pathname + u.search);
+    if (u.pathname === '/stats' || u.pathname === '/stats/run') return fw('https://rec' + u.pathname + u.search);
+    if (u.pathname === '/alpaca/keys') return fw('https://rec/alpaca/keys', { method: 'POST', body: await req.text(), headers: { 'content-type': 'application/json' } });
     return json({ error: 'not found' }, 404);
   },
   // every minute: wake the recorder up if it was restarted (its alarm keeps it going from there)
   async scheduled(_ev, env, ctx) {
-    ctx.waitUntil(rec(env).fetch('https://rec/kick'));
+    ctx.waitUntil(rec(env).fetch('https://rec/kick').catch(() => {}));
     // the options net flow: a minute's run in its own request (its own subrequest budget)
     const now = Date.now();   // (to 16:40: the free plan's last minutes come 15 min after the 16:15 close)
-    if (usSession(now) || usSession(now - 20 * 60e3)) ctx.waitUntil(rec(env).fetch('https://rec/nftick'));
+    if (usSession(now) || usSession(now - 20 * 60e3)) ctx.waitUntil(rec(env).fetch('https://rec/nftick').catch(() => {}));
   },
 };

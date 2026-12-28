@@ -243,3 +243,30 @@ test('recorder: gold kept long, BTC after KEEP_HOURS; the oldest go above the si
   r.prune(now);
   assert.deepEqual(left(), ['xyz:GOLD@new']);
 });
+
+// the last 2 h from memory (no rows read, nothing written early); older history refused past 70 % of the day's free
+// rows read; the recorder out: a 503 with the reason instead of Cloudflare's 1101
+test('recorder: recent trades from memory, the day budget, 503 when the recorder is out', async () => {
+  const { Recorder, default: worker } = await import('../src/worker.js');
+  const ws = new FakeWS();
+  globalThis.fetch = async () => ({ status: 101, webSocket: ws });
+  const env = { COINS: 'xyz:GOLD', KEEP_HOURS: '48', TOKEN: 'secret' };
+  const ctx = fakeCtx();
+  const r = new Recorder(ctx, env);
+  await r.alarm(); await Promise.all(ctx.waits);
+  const now = Date.now();
+  ws.emit({ channel: 'trades', data: [{ coin: 'xyz:GOLD', side: 'B', px: '1', sz: '1', time: now - 1000, tid: 1 }] });
+  await r.alarm();
+  ws.emit({ channel: 'trades', data: [{ coin: 'xyz:GOLD', side: 'A', px: '2', sz: '1', time: now - 500, tid: 2 }] });   // not written yet
+  const rows0 = ctx.db.prepare('SELECT COUNT(*) AS n FROM chunks').get().n;
+  const res = await r.fetch(new Request(`https://rec/trades?coin=xyz:GOLD&from=${now - 60e3}`));
+  assert.equal(res.headers.get('x-from'), 'memory');
+  assert.equal((await res.text()).trim().split('\n').length, 2);                     // the written one + the buffered one
+  assert.equal(ctx.db.prepare('SELECT COUNT(*) AS n FROM chunks').get().n, rows0);   // nothing written early
+  r.usage.read = 0.8 * 5e6;                                                           // 80 % of the day used
+  assert.equal((await r.fetch(new Request(`https://rec/trades?coin=xyz:GOLD&from=${now - 5 * 3600e3}`))).status, 429);
+  assert.equal((await r.fetch(new Request(`https://rec/trades?coin=xyz:GOLD&from=${now - 60e3}`))).status, 200);   // memory still served
+  const env2 = { ...env, REC: { idFromName: () => 'x', get: () => ({ fetch: async () => { throw new Error('Exceeded allowed rows read'); } }) } };
+  const out = await worker.fetch(new Request('https://w/health'), env2);
+  assert.equal(out.status, 503); assert.match((await out.json()).why, /rows read/);
+});

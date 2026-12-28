@@ -702,6 +702,9 @@ var HL_WS = "https://api.hyperliquid.xyz/ws";
 var TICK_MS = 3e4;
 var QUIET_MS = 9e4;
 var MAX_SPAN = 48 * 36e5;
+var MEM_MS = 2 * 36e5;
+var BUDGET_SOFT = 0.7;
+var BUDGET_HARD = 0.9;
 var NF_KEEP = 400 * 864e5;
 var NF_DELAY = 905;
 var SP_FAST = 1e4;
@@ -731,6 +734,8 @@ var Recorder = class extends DurableObject {
     this.sql = this.usage.wrap(ctx.storage.sql);
     this.ws = null;
     this.buf = /* @__PURE__ */ new Map();
+    this.mem = /* @__PURE__ */ new Map();
+    this.memFrom = /* @__PURE__ */ new Map();
     this.seen = /* @__PURE__ */ new Map();
     this.st = { connects: 0, lastMsg: 0, lastOpen: 0, lastError: "", alarms: 0, started: Date.now(), perCoin: {} };
     this.lastPrune = 0;
@@ -751,12 +756,20 @@ var Recorder = class extends DurableObject {
       this.sql.exec("CREATE TABLE IF NOT EXISTS chunks (coin TEXT NOT NULL, t0 INTEGER NOT NULL, t1 INTEGER NOT NULL, n INTEGER NOT NULL, data TEXT NOT NULL)");
       this.sql.exec("CREATE INDEX IF NOT EXISTS chunks_coin_t ON chunks (coin, t1)");
       const since = Date.now() - 10 * 6e4;
+      const memSince = Date.now() - MEM_MS;
       for (const coin of this.coins) {
-        for (const r of this.sql.exec("SELECT data FROM chunks WHERE coin = ? AND t1 >= ?", coin, since)) {
+        const m = [];
+        for (const r of this.sql.exec("SELECT data FROM chunks WHERE coin = ? AND t1 >= ? ORDER BY t0", coin, memSince)) {
           let s = this.seen.get(coin);
           if (!s) this.seen.set(coin, s = /* @__PURE__ */ new Set());
-          for (const x of parseChunk(r.data)) if (x.tid) s.add(x.tid);
+          for (const x of parseChunk(r.data)) {
+            if (x.t >= since && x.tid) s.add(x.tid);
+            if (x.t >= memSince) m.push(x);
+          }
         }
+        m.sort((a, b) => a.t - b.t);
+        this.mem.set(coin, m);
+        this.memFrom.set(coin, memSince);
       }
       this.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
       {
@@ -856,8 +869,31 @@ var Recorder = class extends DurableObject {
       if (!list.length) continue;
       const c = chunkOf(list);
       this.sql.exec("INSERT INTO chunks (coin, t0, t1, n, data) VALUES (?, ?, ?, ?, ?)", coin, c.t0, c.t1, c.n, c.data);
+      this.memAdd(coin, list);
     }
     this.buf.clear();
+  }
+  memAdd(coin, list) {
+    let m = this.mem.get(coin);
+    if (!m) {
+      this.mem.set(coin, m = []);
+      this.memFrom.set(coin, Date.now());
+    }
+    for (const x of list) m.push(x);
+    m.sort((a, b) => a.t - b.t);
+    const cut = Date.now() - MEM_MS;
+    let i = 0;
+    while (i < m.length && m[i].t < cut) i++;
+    if (i) m.splice(0, i);
+    if ((this.memFrom.get(coin) || 0) < cut) this.memFrom.set(coin, cut);
+  }
+  // the day's rows read against the free plan, 0..1 (now, the cursors so far counted)
+  budget() {
+    this.usage.flush();
+    return this.usage.read / FREE_READ;
+  }
+  refuse(why) {
+    return json({ error: "budget", why: `the recorder saves its free daily rows read (${Math.round(this.budget() * 100)} % used): ${why}; again after 00:00 UTC` }, 429);
   }
   async alarm() {
     const now = Date.now();
@@ -1095,6 +1131,7 @@ var Recorder = class extends DurableObject {
   }
   async fetch(req) {
     const u = new URL(req.url);
+    if ((u.pathname === "/stats" || u.pathname === "/stats/run") && this.budget() > BUDGET_SOFT) return this.refuse("the flow source statistics");
     if (u.pathname === "/stats") {
       const days = Math.max(1, Math.min(400, Number(u.searchParams.get("days")) || 30));
       const rows = [...this.sql.exec("SELECT day, und, s FROM fstats ORDER BY day DESC")].map((r) => ({ day: r.day, und: r.und, s: JSON.parse(r.s) }));
@@ -1127,7 +1164,7 @@ var Recorder = class extends DurableObject {
         } catch (e) {
         }
       }
-      if (!this.hRows || Date.now() - this.hRows.at > 24 * 36e5) {
+      if (!this.hRows || Date.now() - this.hRows.at > 24 * 36e5 && this.budget() < BUDGET_SOFT) {
         this.hRows = { at: Date.now(), rows: [...this.sql.exec("SELECT coin, COUNT(*) AS rows, SUM(n) AS trades, MIN(t0) AS oldest FROM chunks GROUP BY coin")] };
         this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", "hrows", JSON.stringify(this.hRows));
       }
@@ -1138,6 +1175,7 @@ var Recorder = class extends DurableObject {
       return json({ ok, usage, dbMB: Math.round(this.dbSize() / 1e6), dbMaxMB: Math.round(this.dbMax / 1e6), longCoins: [...this.longCoins], spicy: this.spicyState(), netflow: this.nfState(), socket: { open: !!this.ws, connects: this.st.connects, quietSec: quiet != null ? Math.round(quiet / 1e3) : null, lastError: this.st.lastError || null }, upSec: Math.round((Date.now() - this.st.started) / 1e3), alarms: this.st.alarms, newRelic: this.st.nr || "not sent yet", fstats: { days: [...this.sql.exec("SELECT COUNT(DISTINCT day) AS n FROM fstats")][0]?.n || 0, pending: this.statsBack ? this.statsBack.length : null, err: this.st.statsErr || null }, nextAlarm: await this.ctx.storage.getAlarm(), coins: this.st.perCoin, stored: rows }, ok ? 200 : 503);
     }
     if (u.pathname === "/liveflow") {
+      if (this.budget() > BUDGET_HARD && !Number(u.searchParams.get("since"))) return this.refuse("the whole day of the live flow (only since= now)");
       const und = String(u.searchParams.get("und") || "").toUpperCase();
       if (!this.unds.includes(und)) return json({ error: "unknown und", unds: this.unds }, 404);
       this.sps.watch[und] = Date.now();
@@ -1150,11 +1188,13 @@ var Recorder = class extends DurableObject {
       const sp = this.spicyState();
       return json({ signedIn: sp.signedIn, err: sp.err, at: sp.lastOk, day0: from, part: f2 > from, since: f2, b, bd, mv });
     }
+    if (u.pathname === "/nftick" && this.budget() > BUDGET_HARD) return json({ skipped: "budget" });
     if (u.pathname === "/nftick") {
       const r = await this.nfRound().catch((e) => ({ error: e.message }));
       return json(r);
     }
     if (u.pathname === "/netflow") {
+      if (this.budget() > BUDGET_SOFT) return this.refuse("the net flow history");
       const now = Date.now(), from = Math.floor((Number(u.searchParams.get("from")) || now - 6 * 864e5) / 1e3), to = Math.floor((Number(u.searchParams.get("to")) || now + 864e5) / 1e3);
       const rows = [...this.sql.exec("SELECT und, t, spot, cb, cs, pb, ps, cv, pv, n FROM nflow WHERE t >= ? AND t < ? ORDER BY t, und", from, to)];
       return new Response(csvOfRows(rows), { headers: { "content-type": "text/csv", ...cors } });
@@ -1196,9 +1236,15 @@ var Recorder = class extends DurableObject {
     if (u.pathname === "/trades") {
       const coin = u.searchParams.get("coin") || "";
       if (!this.coins.includes(coin)) return json({ error: "unknown coin", coins: this.coins }, 404);
-      this.flush();
       const now = Date.now(), to = Math.min(Number(u.searchParams.get("to")) || now, now);
       const from = Math.max(Number(u.searchParams.get("from")) || to - 24 * 36e5, to - MAX_SPAN);
+      if (this.memFrom.has(coin) && from >= this.memFrom.get(coin)) {
+        const out2 = (this.mem.get(coin) || []).concat(this.buf.get(coin) || []).filter((x) => x.t >= from && x.t < to);
+        out2.sort((a, b) => a.t - b.t);
+        return new Response(csvOf(out2), { headers: { "content-type": "text/csv", "x-from": "memory", ...cors } });
+      }
+      if (this.budget() > BUDGET_SOFT) return this.refuse("trades older than " + Math.round(MEM_MS / 36e5) + " h");
+      this.flush();
       const out = [];
       for (const r of this.sql.exec("SELECT data FROM chunks WHERE coin = ? AND t1 >= ? AND t0 < ? ORDER BY t0", coin, from, to)) {
         for (const x of parseChunk(r.data)) if (x.t >= from && x.t < to) out.push(x);
@@ -1213,9 +1259,10 @@ var rec = /* @__PURE__ */ __name((env) => env.REC.get(env.REC.idFromName("rec"))
 var worker_default = {
   async fetch(req, env) {
     const u = new URL(req.url);
+    const fw = /* @__PURE__ */ __name((path, init) => rec(env).fetch(path, init).catch((e) => json({ error: "recorder unavailable", why: String(e && e.message || e) }, 503)), "fw");
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     if (req.method !== "GET" && !(req.method === "POST" && u.pathname === "/alpaca/keys")) return json({ error: "GET only" }, 405);
-    if (u.pathname === "/health") return rec(env).fetch("https://rec/health");
+    if (u.pathname === "/health") return fw("https://rec/health");
     const h = req.headers.get("authorization") || "";
     const got = h.startsWith("Bearer ") ? h.slice(7) : u.searchParams.get("token") || "";
     const want = String(env.TOKEN || "").trim();
@@ -1231,18 +1278,20 @@ var worker_default = {
       if (!sameToken(got.trim(), want)) return json({ error: "token", why: `the token does not match (got ${got.trim().length} chars, the worker has ${want.length})` }, 401);
     }
     if (u.pathname === "/coins") return json(splitCoins(env.COINS));
-    if (u.pathname === "/trades") return rec(env).fetch("https://rec/trades" + u.search);
-    if (u.pathname === "/liveflow" || u.pathname.startsWith("/spicy/")) return rec(env).fetch("https://rec" + u.pathname + u.search);
-    if (u.pathname === "/netflow" || u.pathname === "/netflow/state") return rec(env).fetch("https://rec" + u.pathname + u.search);
-    if (u.pathname === "/stats" || u.pathname === "/stats/run") return rec(env).fetch("https://rec" + u.pathname + u.search);
-    if (u.pathname === "/alpaca/keys") return rec(env).fetch("https://rec/alpaca/keys", { method: "POST", body: await req.text(), headers: { "content-type": "application/json" } });
+    if (u.pathname === "/trades") return fw("https://rec/trades" + u.search);
+    if (u.pathname === "/liveflow" || u.pathname.startsWith("/spicy/")) return fw("https://rec" + u.pathname + u.search);
+    if (u.pathname === "/netflow" || u.pathname === "/netflow/state") return fw("https://rec" + u.pathname + u.search);
+    if (u.pathname === "/stats" || u.pathname === "/stats/run") return fw("https://rec" + u.pathname + u.search);
+    if (u.pathname === "/alpaca/keys") return fw("https://rec/alpaca/keys", { method: "POST", body: await req.text(), headers: { "content-type": "application/json" } });
     return json({ error: "not found" }, 404);
   },
   // every minute: wake the recorder up if it was restarted (its alarm keeps it going from there)
   async scheduled(_ev, env, ctx) {
-    ctx.waitUntil(rec(env).fetch("https://rec/kick"));
+    ctx.waitUntil(rec(env).fetch("https://rec/kick").catch(() => {
+    }));
     const now = Date.now();
-    if (usSession(now) || usSession(now - 20 * 6e4)) ctx.waitUntil(rec(env).fetch("https://rec/nftick"));
+    if (usSession(now) || usSession(now - 20 * 6e4)) ctx.waitUntil(rec(env).fetch("https://rec/nftick").catch(() => {
+    }));
   }
 };
 
@@ -1293,7 +1342,7 @@ var jsonError = /* @__PURE__ */ __name(async (request, env, _ctx, middlewareCtx)
 }, "jsonError");
 var middleware_miniflare3_json_error_default = jsonError;
 
-// .wrangler/tmp/bundle-68FnUf/middleware-insertion-facade.js
+// .wrangler/tmp/bundle-5VBIAG/middleware-insertion-facade.js
 var __INTERNAL_WRANGLER_MIDDLEWARE__ = [
   middleware_ensure_req_body_drained_default,
   middleware_miniflare3_json_error_default
@@ -1325,7 +1374,7 @@ function __facade_invoke__(request, env, ctx, dispatch, finalMiddleware) {
 }
 __name(__facade_invoke__, "__facade_invoke__");
 
-// .wrangler/tmp/bundle-68FnUf/middleware-loader.entry.ts
+// .wrangler/tmp/bundle-5VBIAG/middleware-loader.entry.ts
 var __Facade_ScheduledController__ = class ___Facade_ScheduledController__ {
   constructor(scheduledTime, cron, noRetry) {
     this.scheduledTime = scheduledTime;

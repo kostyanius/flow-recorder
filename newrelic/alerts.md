@@ -21,4 +21,14 @@ Send them to the same destination as the gex-levels alerts (the Discord webhook)
    NRQL:      SELECT count(*) FROM FlowRecorderUsage
    Threshold: Critical when query result is below 1 for at least 15 minutes; loss of signal after 15 minutes
 
+5. Spicytrade's live options flow stops in the US session (a renamed tool, a sign-in lost, their outage - the app then
+   falls back to the Hyperliquid tail)
+   NRQL:      SELECT latest(ok) FROM FlowRecorderSpicy WHERE session = 1 AND signedIn = 1
+   Threshold: Critical when query result is below 1 for at least 10 minutes
+   Signal:    Window 5 min
+
+6. The recorder refuses history to save the day's budget (above 70 % of the free rows read)
+   NRQL:      SELECT latest(dayReadPct) FROM FlowRecorderUsage
+   Threshold: Warning when above 70 at least once in 5 minutes (same as 1, only to know the refusals started)
+
 The day is a UTC day (Cloudflare resets the limits at 00:00 UTC); the counters survive a restart of the recorder.
