@@ -230,6 +230,14 @@ export class Recorder extends DurableObject {
       }
       for (let k = 0; k < 2 && this.statsBack.length; k++) { const dd = this.statsBack.shift(); try { this.statsRun(dd); } catch (e) { this.err('stats'); this.st.statsErr = e.message; } }
       if (now - this.lastPrune > 3600e3) { this.prune(now); this.sql.exec('DELETE FROM lflow WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lflowd WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lmove WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM nflow WHERE t < ?', Math.floor((now - NF_KEEP) / 1000)); this.lastPrune = now; }
+      // once a day: QuantWheel's minutes kept as long as the live flow (the oldest day goes, the last 120 days stay),
+      // per ETF so only the rows that go are read (the key is (und, t)); the source comparison kept 400 days
+      if (now - (this.lastQPrune || 0) > 86400e3) {
+        const cut = Math.floor((now - LF_KEEP) / 1000);
+        for (const und of new Set([...this.unds, ...this.qw.S.bars.keys()])) this.sql.exec('DELETE FROM qflow WHERE und = ? AND t < ?', und, cut);
+        this.sql.exec('DELETE FROM fstats WHERE day < ?', new Date(now - NF_KEEP).toISOString().slice(0, 10));
+        this.lastQPrune = now;
+      }
     } catch (e) {
       this.err(/Exceeded allowed rows/i.test(e.message || '') ? 'rowsLimit' : 'alarm'); throw e;
     } finally {

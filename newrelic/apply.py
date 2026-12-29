@@ -24,6 +24,9 @@ CONDITIONS = [
     ('Spicytrade live flow stopped in the US session', 'SELECT latest(ok) FROM FlowRecorderSpicy WHERE session = 1 AND signedIn = 1', ('BELOW', 1, 600), None, 300, None),
     ('At this pace the free rows run out before 00:00 UTC', 'SELECT latest(readEndPct) FROM FlowRecorderUsage', ('ABOVE', 100, 900), ('ABOVE', 80, 900), 300, None),
     ('History refused to save the day budget (above 70 %)', 'SELECT latest(dayReadPct) FROM FlowRecorderUsage', ('ABOVE', 70, 300), None, 300, None),
+    # the database: the recorder keeps it at 4 GB itself (the oldest Hyperliquid days go); above that the cleanup no
+    # longer keeps up, and at 5 GB (the Free plan, per account) Cloudflare takes no more writes
+    ('Database past 4.3 GB of the 5 GB free storage', 'SELECT latest(dbMB) FROM FlowRecorderUsage', ('ABOVE', 4700, 900), ('ABOVE', 4300, 900), 300, None),
 ]
 
 
