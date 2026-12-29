@@ -63,7 +63,8 @@ function sameToken(a, b) {
 export class Recorder extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.fsm = new Map(); this.nrq = [];   // the flow sources for New Relic (fsAdd, statsRun -> nr)
+    this.fsm = new Map(); this.nrq = [];
+    this.errs = {};   // errors by kind since the last New Relic send (FlowRecorderErrors)   // the flow sources for New Relic (fsAdd, statsRun -> nr)
     this.coins = splitCoins(env.COINS);
     this.keepMs = (Number(env.KEEP_HOURS) || 48) * 3600e3;
     // (the coins kept as long as the space allows, for the history tests of real order flow - a DAO turn backed by
@@ -147,11 +148,11 @@ export class Recorder extends DurableObject {
         ws.accept();
         this.ws = ws; this.st.connects++; this.st.lastMsg = Date.now();
         ws.addEventListener('message', (ev) => this.onMessage(ev.data));
-        ws.addEventListener('close', (ev) => { this.st.lastError = `${new Date().toISOString()} closed ${ev.code} ${ev.reason || ''}`; if (this.ws === ws) this.ws = null; });
-        ws.addEventListener('error', (ev) => { this.st.lastError = `${new Date().toISOString()} error ${ev.message || ''}`; if (this.ws === ws) this.ws = null; });
+        ws.addEventListener('close', (ev) => { this.err('socket'); this.st.lastError = `${new Date().toISOString()} closed ${ev.code} ${ev.reason || ''}`; if (this.ws === ws) this.ws = null; });
+        ws.addEventListener('error', (ev) => { this.err('socket'); this.st.lastError = `${new Date().toISOString()} error ${ev.message || ''}`; if (this.ws === ws) this.ws = null; });
         for (const coin of this.coins) ws.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'trades', coin } }));
       } catch (e) {
-        this.st.lastError = `${new Date().toISOString()} ${e.message}`;
+        this.err('socket'); this.st.lastError = `${new Date().toISOString()} ${e.message}`;
         console.log(JSON.stringify({ level: 'warn', msg: 'connect: ' + e.message }));
       }
     })());
@@ -200,7 +201,8 @@ export class Recorder extends DurableObject {
   }
   // the day's rows read against the free plan, 0..1 (now, the cursors so far counted)
   budget() { this.usage.flush(); return this.usage.read / FREE_READ; }
-  refuse(why) { return json({ error: 'budget', why: `the recorder saves its free daily rows read (${Math.round(this.budget() * 100)} % used): ${why}; again after 00:00 UTC` }, 429); }
+  err(kind) { this.errs[kind] = (this.errs[kind] || 0) + 1; }
+  refuse(why) { this.err('refused'); return json({ error: 'budget', why: `the recorder saves its free daily rows read (${Math.round(this.budget() * 100)} % used): ${why}; again after 00:00 UTC` }, 429); }
 
   async alarm() {
     const now = Date.now();
@@ -213,21 +215,23 @@ export class Recorder extends DurableObject {
       // QuantWheel: every 30 s in the session, its finished minutes written once
       if (usSession(now) && this.qw.S && now - this.qw.S.last >= 29e3) this.ctx.waitUntil(this.qw.round(this.unds, now).then(() => {
         for (const [und, b] of this.qw.toWrite()) { this.sql.exec('INSERT OR REPLACE INTO qflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps); this.fsAdd('qw', und, b); }
-      }).catch((e) => { this.qw.S.err = e.message; }));
+      }).catch((e) => { this.err('quantwheel'); this.qw.S.err = e.message; }));
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else { try { this.ws.send('{"method":"ping"}'); } catch { this.connect(); } }
       if (now - this.lastNr >= 55e3) { this.lastNr = now; this.ctx.waitUntil(this.sendNr(now)); }
       // the day's comparison of the flow sources once its session is over (16:45 NY, Mon-Fri)
       { const l = now + nyOffsetMs(now), d = new Date(l), m = d.getUTCHours() * 60 + d.getUTCMinutes(), day = d.toISOString().slice(0, 10);
-        if (d.getUTCDay() >= 1 && d.getUTCDay() <= 5 && m >= 16 * 60 + 45 && this.statsDone !== day) { this.statsDone = day; try { this.statsRun(day); } catch (e) { this.st.statsErr = e.message; } } }
+        if (d.getUTCDay() >= 1 && d.getUTCDay() <= 5 && m >= 16 * 60 + 45 && this.statsDone !== day) { this.statsDone = day; try { this.statsRun(day); } catch (e) { this.err('stats'); this.st.statsErr = e.message; } } }
       // the days before the comparison was added: once, a few per alarm (the trades of 120 days may be there)
       if (this.statsBack == null) {
         const have = new Set([...this.sql.exec('SELECT DISTINCT day FROM fstats')].map(r => r.day)), list = [];
         for (let i = 1; i <= 120; i++) { const l = new Date(now + nyOffsetMs(now) - i * 86400e3); if (l.getUTCDay() >= 1 && l.getUTCDay() <= 5 && !have.has(l.toISOString().slice(0, 10))) list.push(l.toISOString().slice(0, 10)); }
         this.statsBack = have.size ? [] : list;
       }
-      for (let k = 0; k < 2 && this.statsBack.length; k++) { const dd = this.statsBack.shift(); try { this.statsRun(dd); } catch (e) { this.st.statsErr = e.message; } }
+      for (let k = 0; k < 2 && this.statsBack.length; k++) { const dd = this.statsBack.shift(); try { this.statsRun(dd); } catch (e) { this.err('stats'); this.st.statsErr = e.message; } }
       if (now - this.lastPrune > 3600e3) { this.prune(now); this.sql.exec('DELETE FROM lflow WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lflowd WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lmove WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM nflow WHERE t < ?', Math.floor((now - NF_KEEP) / 1000)); this.lastPrune = now; }
+    } catch (e) {
+      this.err(/Exceeded allowed rows/i.test(e.message || '') ? 'rowsLimit' : 'alarm'); throw e;
     } finally {
       await this.ctx.storage.setAlarm(now + (live ? SP_FAST : TICK_MS));
     }
@@ -257,7 +261,7 @@ export class Recorder extends DurableObject {
       if (bad) throw bad;
       S.polls++; S.lastOk = Date.now(); S.err = '';
     } catch (e) {
-      S.fails++; S.err = `${new Date().toISOString()} ${e.message || e}`;
+      S.fails++; this.err('spicytrade'); S.err = `${new Date().toISOString()} ${e.message || e}`;
       S.mult = Math.min(6, (S.mult || 1) * 2); S.slowTill = Date.now() + 5 * 60e3;
       console.log(JSON.stringify({ level: 'warn', msg: 'spicytrade: ' + (e.message || e) }));
     } finally { S.busy = false; }
@@ -298,7 +302,7 @@ export class Recorder extends DurableObject {
           const r = await this.nf.step(und, st, end, openTs, dayIso);
           for (const x of r.rows) { this.sql.exec('INSERT OR REPLACE INTO nflow (und, t, spot, cb, cs, pb, ps, cv, pv, n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', und, x.t, x.spot, x.cb, x.cs, x.pb, x.ps, x.cv, x.pv, x.n); this.fsAdd('al', und, x); }
           S.st[und] = r.st; if (r.info) S.info[und] = r.info;
-        } catch (e) { errs.push(`${und}: ${e.message || e}`); }   // this ETF waits for the next minute, the others go on
+        } catch (e) { this.err('alpaca'); errs.push(`${und}: ${e.message || e}`); }   // this ETF waits for the next minute, the others go on
       }
       this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', 'nfstate', JSON.stringify(S.st));
       S.runs++;
@@ -339,7 +343,8 @@ export class Recorder extends DurableObject {
     }
     // the minute's Durable Object SQL use: the totals and the day against the free plan, then the queries that read most
     events.push({ eventType: 'FlowRecorderUsage', timestamp: ts, rowsRead: us.rowsRead, rowsWritten: us.rowsWritten, day: us.day,
-      dayRowsRead: us.dayRowsRead, dayRowsWritten: us.dayRowsWritten, dayReadPct: us.dayReadPct, dayWritePct: us.dayWritePct });
+      dayRowsRead: us.dayRowsRead, dayRowsWritten: us.dayRowsWritten, dayReadPct: us.dayReadPct, dayWritePct: us.dayWritePct,
+      dbMB: Math.round(this.dbSize() / 1e5) / 10, dbPct: this.dbMax ? Math.round(this.dbSize() / this.dbMax * 1000) / 10 : null });   // the storage too (the size budget)
     for (const x of us.per.slice(0, 10)) events.push({ eventType: 'FlowRecorderQuery', timestamp: ts, ...x });
     // (MyTerminal 0.99.512) the flow sources side by side, minute by minute (FlowSourceMinute: a Spicytrade minute once it is
     // over - it is rewritten by each look until then; QuantWheel's and Alpaca's come finished), and the daily comparison
@@ -352,6 +357,9 @@ export class Recorder extends DurableObject {
       this.fsm.delete(k);
     }
     events.push(...this.nrq.splice(0, 300));
+    // errors by kind since the last send, one event a minute (all kinds, zeros too, so the chart has its baseline)
+    { const e = this.errs; this.errs = {}; const kinds = ['refused', 'socket', 'spicytrade', 'quantwheel', 'alpaca', 'stats', 'alarm', 'rowsLimit'];
+      events.push({ eventType: 'FlowRecorderErrors', timestamp: ts, total: kinds.reduce((a, k) => a + (e[k] || 0), 0), ...Object.fromEntries(kinds.map(k => [k, e[k] || 0])) }); }
     try {
       const r = await fetch(`https://${host}/v1/accounts/events`, { method: 'POST', headers: { 'content-type': 'application/json', 'Api-Key': key }, body: JSON.stringify(events) });
       this.st.nr = `${new Date(now).toISOString()} ${region} HTTP ${r.status}${r.ok ? '' : ' ' + (await r.text()).slice(0, 200)}`;

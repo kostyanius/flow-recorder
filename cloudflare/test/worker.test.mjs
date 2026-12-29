@@ -71,7 +71,8 @@ test('recorder: subscribes, writes once per tick without duplicates, serves trad
   r2.env.NR_LICENSE_KEY = 'eu01xxNRAL'; r2.env.NR_REGION = 'EU';
   await r2.sendNr(Date.now());
   assert.equal(posted.url, 'https://insights-collector.eu01.nr-data.net/v1/accounts/events');
-  assert.deepEqual(posted.body.map(e => e.eventType), ['FlowRecorder', 'FlowRecorderSpicy', 'FlowRecorderCoin', 'FlowRecorderUsage']);
+  assert.deepEqual(posted.body.map(e => e.eventType), ['FlowRecorder', 'FlowRecorderSpicy', 'FlowRecorderCoin', 'FlowRecorderUsage', 'FlowRecorderErrors']);
+  assert.equal(posted.body.find(e => e.eventType === 'FlowRecorderErrors').total, 0);   // (the errors by kind, every minute)
   assert.equal(posted.body[0].ok, 1); assert.equal(posted.body[2].trades, 2);
   assert.equal(posted.body[1].signedIn, 0); assert.equal(posted.body[1].ok, 1);   // not signed in: nothing to watch
   // the worker in front: the token

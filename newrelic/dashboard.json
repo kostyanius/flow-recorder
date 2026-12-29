@@ -7,7 +7,7 @@
       "name": "Limits",
       "widgets": [
         {
-          "title": "Today, % of the free day (read / written)",
+          "title": "Used today, % of the free limits (rows: the UTC day; storage: the size budget)",
           "layout": {
             "column": 1,
             "row": 1,
@@ -23,7 +23,7 @@
                 "accountIds": [
                   8614199
                 ],
-                "query": "SELECT latest(dayReadPct) AS 'Rows read, %', latest(dayWritePct) AS 'Rows written, %', latest(dayRowsRead) AS 'Rows read', latest(dayRowsWritten) AS 'Rows written' FROM FlowRecorderUsage SINCE 30 minutes ago"
+                "query": "SELECT latest(dayReadPct) AS 'Rows read, % used', latest(dayWritePct) AS 'Rows written, % used', latest(dbPct) AS 'Storage, % used' FROM FlowRecorderUsage SINCE 30 minutes ago"
               }
             ],
             "thresholds": [
@@ -39,11 +39,33 @@
           }
         },
         {
-          "title": "Day so far, % of the free plan",
+          "title": "Left today",
           "layout": {
             "column": 5,
             "row": 1,
-            "width": 8,
+            "width": 4,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.billboard"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT 100 - latest(dayReadPct) AS 'Rows read, % left', 100 - latest(dayWritePct) AS 'Rows written, % left', latest(dayRowsRead) AS 'Rows read (of 5 M)', latest(dayRowsWritten) AS 'Rows written (of 100 k)', latest(dbMB) AS 'Storage, MB' FROM FlowRecorderUsage SINCE 30 minutes ago"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Day so far, % of the free plan",
+          "layout": {
+            "column": 9,
+            "row": 1,
+            "width": 4,
             "height": 3
           },
           "visualization": {
@@ -144,6 +166,50 @@
                   8614199
                 ],
                 "query": "SELECT latest(ok) AS 'socket ok', latest(quietSec) AS 'quiet, s', latest(connects) AS connects FROM FlowRecorder SINCE 10 minutes ago"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Errors today, by kind",
+          "layout": {
+            "column": 1,
+            "row": 11,
+            "width": 4,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.billboard"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT sum(total) AS 'all', sum(refused) AS 'refused (budget)', sum(socket) AS 'Hyperliquid socket', sum(spicytrade) AS 'Spicytrade', sum(quantwheel) AS 'QuantWheel', sum(alpaca) AS 'Alpaca', sum(rowsLimit) AS 'rows limit', sum(alarm) AS 'alarm', sum(stats) AS 'stats' FROM FlowRecorderErrors SINCE today"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Errors per 10 min, by kind",
+          "layout": {
+            "column": 5,
+            "row": 11,
+            "width": 8,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.line"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT sum(refused) AS 'refused', sum(socket) AS 'socket', sum(spicytrade) AS 'Spicytrade', sum(quantwheel) AS 'QuantWheel', sum(alpaca) AS 'Alpaca', sum(rowsLimit) AS 'rows limit', sum(alarm) AS 'alarm' FROM FlowRecorderErrors TIMESERIES 10 minutes SINCE 1 day ago"
               }
             ]
           }
