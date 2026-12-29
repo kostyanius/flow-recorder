@@ -213,6 +213,60 @@
               }
             ]
           }
+        },
+        {
+          "title": "Burn rate: % of the free day an hour, and where the day ends at this pace",
+          "layout": {
+            "column": 1,
+            "row": 14,
+            "width": 4,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.billboard"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT latest(readPctPerHour) AS 'Rows read, % an hour', latest(writePctPerHour) AS 'Rows written, % an hour', latest(readEndPct) AS 'Rows read at 00:00 UTC, %', latest(writeEndPct) AS 'Rows written at 00:00 UTC, %' FROM FlowRecorderUsage SINCE 30 minutes ago"
+              }
+            ],
+            "thresholds": [
+              {
+                "alertSeverity": "WARNING",
+                "value": 70
+              },
+              {
+                "alertSeverity": "CRITICAL",
+                "value": 95
+              }
+            ]
+          }
+        },
+        {
+          "title": "Burn rate over the day (% of the free day an hour)",
+          "layout": {
+            "column": 5,
+            "row": 14,
+            "width": 8,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.line"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT latest(readPctPerHour) AS 'read % / h', latest(writePctPerHour) AS 'written % / h', latest(readEndPct) AS 'read at day end %' FROM FlowRecorderUsage TIMESERIES 10 minutes SINCE 1 day ago"
+              }
+            ]
+          }
         }
       ]
     },

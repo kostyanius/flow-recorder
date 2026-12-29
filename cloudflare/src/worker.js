@@ -344,7 +344,7 @@ export class Recorder extends DurableObject {
     // the minute's Durable Object SQL use: the totals and the day against the free plan, then the queries that read most
     events.push({ eventType: 'FlowRecorderUsage', timestamp: ts, rowsRead: us.rowsRead, rowsWritten: us.rowsWritten, day: us.day,
       dayRowsRead: us.dayRowsRead, dayRowsWritten: us.dayRowsWritten, dayReadPct: us.dayReadPct, dayWritePct: us.dayWritePct,
-      dbMB: Math.round(this.dbSize() / 1e5) / 10, dbPct: this.dbMax ? Math.round(this.dbSize() / this.dbMax * 1000) / 10 : null });   // the storage too (the size budget)
+      dbMB: Math.round(this.dbSize() / 1e5) / 10, dbPct: this.dbMax ? Math.round(this.dbSize() / this.dbMax * 1000) / 10 : null, ...this.burn(us, now) });   // the storage too (the size budget)
     for (const x of us.per.slice(0, 10)) events.push({ eventType: 'FlowRecorderQuery', timestamp: ts, ...x });
     // (MyTerminal 0.99.512) the flow sources side by side, minute by minute (FlowSourceMinute: a Spicytrade minute once it is
     // over - it is rewritten by each look until then; QuantWheel's and Alpaca's come finished), and the daily comparison
@@ -368,6 +368,17 @@ export class Recorder extends DurableObject {
       this.st.nr = `${new Date(now).toISOString()} ${e.message}`;
       console.log(JSON.stringify({ level: 'warn', msg: 'New Relic: ' + e.message }));
     }
+  }
+
+  // how fast the free day goes: rows read / written an hour (over the last hour of minutes) and where the day would end
+  // at that pace (% of the free limit at 00:00 UTC)
+  burn(us, now) {
+    const r = this.rr || (this.rr = []);
+    r.push([now, us.rowsRead || 0, us.rowsWritten || 0]); while (r.length && now - r[0][0] > 3600e3) r.shift();
+    const span = Math.max(60e3, now - r[0][0] + 60e3), rd = r.reduce((a, x) => a + x[1], 0) / span * 3600e3, wr = r.reduce((a, x) => a + x[2], 0) / span * 3600e3;
+    const left = (86400e3 - (now % 86400e3)) / 3600e3;
+    return { readPerHour: Math.round(rd), writePerHour: Math.round(wr), readPctPerHour: Math.round(rd / 5e6 * 1000) / 10, writePctPerHour: Math.round(wr / 1e5 * 1000) / 10,
+      readEndPct: Math.round(((us.dayRowsRead || 0) + rd * left) / 5e6 * 1000) / 10, writeEndPct: Math.round(((us.dayRowsWritten || 0) + wr * left) / 1e5 * 1000) / 10 };
   }
 
   // a minute of one flow source for New Relic (net: calls bought - sold minus puts bought - sold, money)

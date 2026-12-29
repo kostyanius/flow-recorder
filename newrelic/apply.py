@@ -22,6 +22,7 @@ CONDITIONS = [
     ('A query reads a lot (full table scan)', "SELECT sum(rowsRead) FROM FlowRecorderQuery FACET q", ('ABOVE', 50000, 300), None, 300, None),
     ('The recorder stopped reporting', 'SELECT count(*) FROM FlowRecorderUsage', ('BELOW', 1, 900), None, 300, 900),
     ('Spicytrade live flow stopped in the US session', 'SELECT latest(ok) FROM FlowRecorderSpicy WHERE session = 1 AND signedIn = 1', ('BELOW', 1, 600), None, 300, None),
+    ('At this pace the free rows run out before 00:00 UTC', 'SELECT latest(readEndPct) FROM FlowRecorderUsage', ('ABOVE', 100, 900), ('ABOVE', 80, 900), 300, None),
     ('History refused to save the day budget (above 70 %)', 'SELECT latest(dayReadPct) FROM FlowRecorderUsage', ('ABOVE', 70, 300), None, 300, None),
 ]
 
