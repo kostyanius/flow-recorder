@@ -57,10 +57,10 @@ def policy_id():
     r = gql('query($a: Int!) { actor { account(id: $a) { alerts { policiesSearch(searchCriteria: {name: "%s"}) { policies { id name } } } } } }' % POLICY, {'a': ACC})
     pol = [p for p in r['actor']['account']['alerts']['policiesSearch']['policies'] if p['name'] == POLICY]
     if pol:
-        return pol[0]['id']
+        return pol[0]['id'], False
     r = gql('mutation($a: Int!) { alertsPolicyCreate(accountId: $a, policy: {name: "%s", incidentPreference: PER_CONDITION}) { id } }' % POLICY, {'a': ACC})
     print('alert policy created')
-    return r['alertsPolicyCreate']['id']
+    return r['alertsPolicyCreate']['id'], True
 
 
 def conditions(pid):
@@ -103,6 +103,11 @@ if __name__ == '__main__':
     if not KEY:
         raise SystemExit('NR_USER_KEY is not set (repo secret): New Relic -> your name -> API keys -> Create a key -> User')
     dashboard()
-    pid = policy_id()
+    pid, new = policy_id()
     conditions(pid)
-    workflow(pid)
+    # the Discord workflow only with a new policy: the search for an existing one by name missed it and a second
+    # workflow was made on the next run (two messages for each alert)
+    if new:
+        workflow(pid)
+    else:
+        print('workflow: kept as it is (made with the policy)')
