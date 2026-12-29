@@ -129,7 +129,9 @@ export class Recorder extends DurableObject {
       }
       const kv = [...this.sql.exec("SELECT v FROM kv WHERE k = 'spicy'")][0];
       try { this.spCfg.spicy = kv ? JSON.parse(kv.v) : {}; } catch { this.spCfg.spicy = {}; }
-      if (!(await ctx.storage.getAlarm())) await ctx.storage.setAlarm(Date.now() + 1000);
+      // (Dec 2026) an alarm left in the past counts as none: after a day over the free rows the alarm's retries gave up,
+      // the stale time stayed set and the recorder stood still (the cron's kick saw an alarm and did nothing)
+      { const a = await ctx.storage.getAlarm(); if (!a || a < Date.now() - 60e3) await ctx.storage.setAlarm(Date.now() + 1000); }
     });
   }
 
@@ -410,7 +412,7 @@ export class Recorder extends DurableObject {
       return json({ ok: true, done });
     }
     if (u.pathname === '/kick') {
-      if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + 1000);
+      { const a = await this.ctx.storage.getAlarm(); if (!a || a < Date.now() - 60e3) await this.ctx.storage.setAlarm(Date.now() + 1000); }   // a stale alarm in the past re-armed too
       return json({ ok: true });
     }
     if (u.pathname === '/health') {
