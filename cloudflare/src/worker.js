@@ -42,7 +42,7 @@ import { createUsage, FREE_READ } from './usage.js';
 import { createQw, qwAllowed } from './qw.js';
 
 const HL_WS = 'https://api.hyperliquid.xyz/ws';
-const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3;
+const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3, CHUNK_MAX = 600e3;   // (a chunk: the trades of half a minute; 10 min of slack)
 // the last MEM_MS of every coin also in memory: /trades inside it reads no rows (the live tails of every device, the
 // recent big trades); the day's budget of rows read: past BUDGET_SOFT of the free 5 M the history reads are refused,
 // past BUDGET_HARD everything but the recording and the live options flow - the recording never stops
@@ -229,7 +229,7 @@ export class Recorder extends DurableObject {
         this.statsBack = have.size ? [] : list;
       }
       for (let k = 0; k < 2 && this.statsBack.length; k++) { const dd = this.statsBack.shift(); try { this.statsRun(dd); } catch (e) { this.err('stats'); this.st.statsErr = e.message; } }
-      if (now - this.lastPrune > 3600e3) { this.prune(now); this.sql.exec('DELETE FROM lflow WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lflowd WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM lmove WHERE t < ?', Math.floor((now - LF_KEEP) / 1000)); this.sql.exec('DELETE FROM nflow WHERE t < ?', Math.floor((now - NF_KEEP) / 1000)); this.lastPrune = now; }
+      if (now - this.lastPrune > 3600e3) { this.prune(now); this.pruneFlow(now); this.lastPrune = now; }
       // once a day: QuantWheel's minutes kept as long as the live flow (the oldest day goes, the last 120 days stay),
       // per ETF so only the rows that go are read (the key is (und, t)); the source comparison kept 400 days
       if (now - (this.lastQPrune || 0) > 86400e3) {
@@ -284,6 +284,14 @@ export class Recorder extends DurableObject {
       const o = [...this.sql.exec('SELECT MIN(t0) AS t FROM chunks')][0]?.t; if (!o) break;
       this.sql.exec('DELETE FROM chunks WHERE t1 < ?', Math.min(o + 86400e3, now - this.keepMs));
     }
+  }
+  // (per ETF through the (und, t) key: "t < ?" alone read the four tables whole every hour, ~15 k rows an hour round the clock)
+  pruneFlow(now) {
+    const lc = Math.floor((now - LF_KEEP) / 1000), nc = Math.floor((now - NF_KEEP) / 1000);
+    for (const und of new Set([...this.unds, ...Object.keys(this.sps?.watch || {})])) {
+      for (const tb of ['lflow', 'lflowd', 'lmove']) this.sql.exec(`DELETE FROM ${tb} WHERE und = ? AND t < ?`, und, lc);
+    }
+    for (const und of new Set([...NF_UNDS, ...this.unds])) this.sql.exec('DELETE FROM nflow WHERE und = ? AND t < ?', und, nc);
   }
   dbSize() { try { return Number(this.ctx.storage.sql.databaseSize) || 0; } catch { return 0; } }
 
@@ -402,7 +410,7 @@ export class Recorder extends DurableObject {
     const day0 = Math.floor(nyDayStart(Date.parse(day + 'T17:00:00Z')) / 1000), a = day0 * 1000, b = (day0 + 86400) * 1000, out = {};
     for (const und of this.unds) {
       const coin = HL_OF[und], hl = [];
-      if (coin) for (const r of this.sql.exec('SELECT data FROM chunks WHERE coin = ? AND t1 >= ? AND t0 < ? ORDER BY t0', coin, a, b)) for (const x of parseChunk(r.data)) if (x.t >= a && x.t < b) hl.push(x);
+      if (coin) for (const r of this.sql.exec('SELECT data FROM chunks WHERE coin = ? AND t1 >= ? AND t1 < ? AND t0 < ? ORDER BY t0', coin, a, b + CHUNK_MAX, b)) for (const x of parseChunk(r.data)) if (x.t >= a && x.t < b) hl.push(x);
       const sp = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM lflow WHERE und = ? AND t >= ? AND t < ?', und, day0, day0 + 86400)];
       const al = [...this.sql.exec('SELECT t, spot, cb, cs, pb, ps FROM nflow WHERE und = ? AND t >= ? AND t < ?', und, day0, day0 + 86400)];
       const qw = [...this.sql.exec('SELECT t, cb, cs, pb, ps FROM qflow WHERE und = ? AND t >= ? AND t < ?', und, day0, day0 + 86400)];
@@ -485,7 +493,10 @@ export class Recorder extends DurableObject {
     if (u.pathname === '/netflow') {
       if (this.budget() > BUDGET_SOFT) return this.refuse('the net flow history');
       const now = Date.now(), from = Math.floor((Number(u.searchParams.get('from')) || now - 6 * 86400e3) / 1000), to = Math.floor((Number(u.searchParams.get('to')) || now + 86400e3) / 1000);
-      const rows = [...this.sql.exec('SELECT und, t, spot, cb, cs, pb, ps, cv, pv, n FROM nflow WHERE t >= ? AND t < ? ORDER BY t, und', from, to)];
+      // (per ETF through the (und, t) key: "t >= ?" alone scanned the whole table on every call - the apps' top-up every
+      // 50 s read the 400 days each time)
+      const rows = [...new Set([...NF_UNDS, ...this.unds])].flatMap(und => [...this.sql.exec('SELECT und, t, spot, cb, cs, pb, ps, cv, pv, n FROM nflow WHERE und = ? AND t >= ? AND t < ?', und, from, to)])
+        .sort((x, y) => x.t - y.t || (x.und < y.und ? -1 : x.und > y.und ? 1 : 0));
       return new Response(csvOfRows(rows), { headers: { 'content-type': 'text/csv', ...cors } });
     }
     if (u.pathname === '/netflow/state') return json(this.nfState());
@@ -519,7 +530,10 @@ export class Recorder extends DurableObject {
       if (this.budget() > BUDGET_SOFT) return this.refuse('trades older than ' + Math.round(MEM_MS / 3600e3) + ' h');
       this.flush();
       const out = [];
-      for (const r of this.sql.exec('SELECT data FROM chunks WHERE coin = ? AND t1 >= ? AND t0 < ? ORDER BY t0', coin, from, to)) {
+      // (the index range bounded at both ends: "t0 < to" is no part of the (coin, t1) index, so a past day read every row
+      // from that day to now - the trades archive's backfill read 3.4 M rows in one minute. A chunk is half a minute of
+      // trades, so no chunk that starts before "to" ends 10 min after it)
+      for (const r of this.sql.exec('SELECT data FROM chunks WHERE coin = ? AND t1 >= ? AND t1 < ? AND t0 < ? ORDER BY t0', coin, from, to + CHUNK_MAX, to)) {
         for (const x of parseChunk(r.data)) if (x.t >= from && x.t < to) out.push(x);
       }
       out.sort((a, b) => a.t - b.t);
