@@ -9,9 +9,8 @@ jobs:
       NR_USER_KEY: ${{ secrets.NR_USER_KEY }}
     steps:
       - run: |
-          for Q in "SELECT sum(rowsRead), sum(calls) FROM FlowRecorderQuery FACET q SINCE today LIMIT 15" \
-                   "SELECT sum(rowsRead) FROM FlowRecorderQuery FACET q SINCE 2 days ago UNTIL today LIMIT 15" \
-                   "SELECT sum(rowsRead) FROM FlowRecorderUsage SINCE today TIMESERIES 1 hour"; do
+          for Q in "SELECT timestamp, rowsRead, calls FROM FlowRecorderQuery WHERE q = 'SELECT chunks' AND rowsRead > 20000 SINCE 2 days ago LIMIT 40" \
+                   "SELECT latest(dayRowsRead), min(dayRowsRead) FROM FlowRecorderUsage SINCE 2 days ago TIMESERIES 2 hours"; do
             python3 - "$Q" <<'PY'
           import json, os, sys, urllib.request
           q = sys.argv[1]
