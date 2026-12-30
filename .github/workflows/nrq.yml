@@ -1,0 +1,24 @@
+name: nrq
+on:
+  push:
+    branches: [nr-query]
+jobs:
+  q:
+    runs-on: ubuntu-latest
+    env:
+      NR_USER_KEY: ${{ secrets.NR_USER_KEY }}
+    steps:
+      - run: |
+          for Q in "SELECT sum(rowsRead), sum(calls) FROM FlowRecorderQuery FACET q SINCE today LIMIT 15" \
+                   "SELECT sum(rowsRead) FROM FlowRecorderQuery FACET q SINCE 2 days ago UNTIL today LIMIT 15" \
+                   "SELECT sum(rowsRead) FROM FlowRecorderUsage SINCE today TIMESERIES 1 hour"; do
+            python3 - "$Q" <<'PY'
+          import json, os, sys, urllib.request
+          q = sys.argv[1]
+          body = json.dumps({'query': 'query($a: Int!, $q: Nrql!) { actor { account(id: $a) { nrql(query: $q) { results } } } }', 'variables': {'a': 8614199, 'q': q}}).encode()
+          r = urllib.request.Request('https://api.eu.newrelic.com/graphql', body, {'Content-Type': 'application/json', 'API-Key': os.environ['NR_USER_KEY']})
+          res = json.load(urllib.request.urlopen(r))['data']['actor']['account']['nrql']['results']
+          print('==', q)
+          for x in res: print(json.dumps(x))
+          PY
+          done
