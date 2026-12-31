@@ -288,3 +288,26 @@ test('recorder: /liveflow gives QuantWheel to the subscriber only, Spicytrade to
   const viaTok = await (await worker.fetch(new Request('https://w/liveflow?und=QQQ', { headers: { authorization: 'Bearer secret' } }), env2)).json();
   assert.notEqual(viaTok.src, 'qw');
 });
+
+test('recorder: Hyperliquid open interest once a minute per coin (main + xyz dex), served by /oi', async () => {
+  const { Recorder } = await import('../src/worker.js');
+  const asked = [];
+  globalThis.fetch = async (url, o) => {
+    const b = JSON.parse(o.body); asked.push(b.dex || 'main');
+    const r = b.dex === 'xyz'
+      ? [{ universe: [{ name: 'xyz:GOLD' }, { name: 'xyz:TSLA' }] }, [{ openInterest: '1234.5', markPx: '3520.1' }, { openInterest: '9', markPx: '1' }]]
+      : [{ universe: [{ name: 'BTC' }] }, [{ openInterest: '25000', markPx: '95000' }]];
+    return { ok: true, status: 200, json: async () => r };
+  };
+  const ctx = fakeCtx(), r = new Recorder(ctx, { COINS: 'xyz:GOLD,BTC', TOKEN: 's' });
+  const now = Date.parse('2026-12-31T02:00:30Z');
+  assert.equal(await r.oiRound(now), 2);
+  assert.deepEqual(asked.sort(), ['main', 'xyz']);
+  await r.oiRound(now + 60e3);
+  const rows = ctx.db.prepare('SELECT coin, t, oi, px FROM oi ORDER BY coin, t').all();
+  assert.deepEqual(rows.map(x => [x.coin, x.t, x.oi]), [['BTC', now / 1000 - 30, 25000], ['BTC', now / 1000 + 30, 25000], ['xyz:GOLD', now / 1000 - 30, 1234.5], ['xyz:GOLD', now / 1000 + 30, 1234.5]]);
+  const res = await r.fetch(new Request(`https://rec/oi?coin=xyz:GOLD&from=${now / 1000 - 600}&to=${now / 1000 + 600}`));
+  const j = await res.json();
+  assert.equal(j.rows.length, 2); assert.deepEqual(j.rows[0], [now / 1000 - 30, 1234.5, 3520.1]);
+  assert.equal((await r.fetch(new Request('https://rec/oi?coin=xyz:TSLA'))).status, 404);
+});
