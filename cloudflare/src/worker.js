@@ -97,6 +97,7 @@ export class Recorder extends DurableObject {
     this.nfs = { busy: false, st: {}, err: '', lastOk: 0, runs: 0, info: {} };
     this.sps = { busy: false, last: {}, watch: {}, mult: 1, slowTill: 0, err: '', lastOk: 0, polls: 0, fails: 0, nrPolls: 0, nrFails: 0 };
     ctx.blockConcurrencyWhile(async () => {
+      this.sql.exec('DROP TABLE IF EXISTS oi');   // (the open interest recording is gone: its rows too)
       this.sql.exec('CREATE TABLE IF NOT EXISTS chunks (coin TEXT NOT NULL, t0 INTEGER NOT NULL, t1 INTEGER NOT NULL, n INTEGER NOT NULL, data TEXT NOT NULL)');
       this.sql.exec('CREATE INDEX IF NOT EXISTS chunks_coin_t ON chunks (coin, t1)');
       // the ids of the last 10 min: a restart does not write those trades twice
