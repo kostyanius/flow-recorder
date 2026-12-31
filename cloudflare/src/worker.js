@@ -42,7 +42,6 @@ import { createUsage, FREE_READ } from './usage.js';
 import { createQw, qwAllowed } from './qw.js';
 
 const HL_WS = 'https://api.hyperliquid.xyz/ws';
-const OI_KEEP = 30 * 86400e3;
 const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3, CHUNK_MAX = 600e3;   // (a chunk: the trades of half a minute; 10 min of slack)
 // the last MEM_MS of every coin also in memory: /trades inside it reads no rows (the live tails of every device, the
 // recent big trades); the day's budget of rows read: past BUDGET_SOFT of the free 5 M the history reads are refused,
@@ -117,8 +116,6 @@ export class Recorder extends DurableObject {
         this.mem.set(coin, m); this.memFrom.set(coin, memSince);
       }
       this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
-      // (oi) Hyperliquid's open interest of the recorded coins, once a minute (its API gives only the current value)
-      this.sql.exec('CREATE TABLE IF NOT EXISTS oi (coin TEXT NOT NULL, t INTEGER NOT NULL, oi REAL, px REAL, PRIMARY KEY (coin, t))');
       { const k = [...this.sql.exec("SELECT v FROM kv WHERE k = 'usage'")][0]; if (k) this.usage.load(k.v); }
       this.sql.exec('CREATE TABLE IF NOT EXISTS qflow (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
       this.sql.exec('CREATE TABLE IF NOT EXISTS lflow (und TEXT NOT NULL, t INTEGER NOT NULL, cb REAL, cs REAL, pb REAL, ps REAL, PRIMARY KEY (und, t))');
@@ -222,7 +219,6 @@ export class Recorder extends DurableObject {
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else { try { this.ws.send('{"method":"ping"}'); } catch { this.connect(); } }
       if (now - this.lastNr >= 55e3) { this.lastNr = now; this.ctx.waitUntil(this.sendNr(now)); }
-      if (now - (this.lastOi || 0) >= 59e3) { this.lastOi = now; this.ctx.waitUntil(this.oiRound(now).catch((e) => { this.err('oi'); this.st.oiErr = e.message; })); }
       // the day's comparison of the flow sources once its session is over (16:45 NY, Mon-Fri)
       { const l = now + nyOffsetMs(now), d = new Date(l), m = d.getUTCHours() * 60 + d.getUTCMinutes(), day = d.toISOString().slice(0, 10);
         if (d.getUTCDay() >= 1 && d.getUTCDay() <= 5 && m >= 16 * 60 + 45 && this.statsDone !== day) { this.statsDone = day; try { this.statsRun(day); } catch (e) { this.err('stats'); this.st.statsErr = e.message; } } }
@@ -290,33 +286,12 @@ export class Recorder extends DurableObject {
     }
   }
   // (per ETF through the (und, t) key: "t < ?" alone read the four tables whole every hour, ~15 k rows an hour round the clock)
-  // the open interest of every recorded coin, one row per coin per minute: Hyperliquid's main dex and the xyz one (gold,
-  // silver, the indices) in one request each; written rows only (the reads are the app's /oi, by the (coin, t) key)
-  async oiRound(now) {
-    const t = Math.floor(now / 60000) * 60, dexes = [...new Set(this.coins.map(c => c.includes(':') ? c.split(':')[0] : ''))];
-    let n = 0;
-    for (const dex of dexes) {
-      const r = await fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(dex ? { type: 'metaAndAssetCtxs', dex } : { type: 'metaAndAssetCtxs' }) });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const [meta, ctxs] = await r.json(), uni = (meta && meta.universe) || [];
-      for (let i = 0; i < uni.length; i++) {
-        const name = uni[i].name, coin = dex && !name.includes(':') ? dex + ':' + name : name, c = ctxs && ctxs[i];
-        if (!this.coins.includes(coin) || !c) continue;
-        const oi = Number(c.openInterest), px = Number(c.markPx);
-        if (!(oi >= 0)) continue;
-        this.sql.exec('INSERT OR REPLACE INTO oi (coin, t, oi, px) VALUES (?, ?, ?, ?)', coin, t, oi, px > 0 ? px : null); n++;
-      }
-    }
-    this.st.oiAt = now; this.st.oiRows = n;
-    return n;
-  }
   pruneFlow(now) {
     const lc = Math.floor((now - LF_KEEP) / 1000), nc = Math.floor((now - NF_KEEP) / 1000);
     for (const und of new Set([...this.unds, ...Object.keys(this.sps?.watch || {})])) {
       for (const tb of ['lflow', 'lflowd', 'lmove']) this.sql.exec(`DELETE FROM ${tb} WHERE und = ? AND t < ?`, und, lc);
     }
     for (const und of new Set([...NF_UNDS, ...this.unds])) this.sql.exec('DELETE FROM nflow WHERE und = ? AND t < ?', und, nc);
-    for (const coin of this.coins) this.sql.exec('DELETE FROM oi WHERE coin = ? AND t < ?', coin, Math.floor((now - OI_KEEP) / 1000));   // (oi: 30 days)
   }
   dbSize() { try { return Number(this.ctx.storage.sql.databaseSize) || 0; } catch { return 0; } }
 
@@ -541,14 +516,6 @@ export class Recorder extends DurableObject {
       try { await this.sp.finish(u.searchParams.get('u') || ''); this.sps.err = ''; return json({ ok: true }); } catch (e) { return json({ error: e.message || String(e) }, 400); }
     }
     if (u.pathname === '/spicy/out') { this.sp.signOut(); return json({ ok: true }); }
-    if (u.pathname === '/oi') {   // { coin, from, to } in seconds -> [[t, oi, px], ...] by the (coin, t) key
-      const coin = u.searchParams.get('coin') || '';
-      if (!this.coins.includes(coin)) return json({ error: 'unknown coin', coins: this.coins }, 404);
-      const now = Math.floor(Date.now() / 1000), to = Math.min(Number(u.searchParams.get('to')) || now, now);
-      const from = Math.max(Number(u.searchParams.get('from')) || to - 86400, to - 7 * 86400);
-      const rows = [...this.sql.exec('SELECT t, oi, px FROM oi WHERE coin = ? AND t >= ? AND t <= ? ORDER BY t', coin, from, to)].map(r => [r.t, r.oi, r.px]);
-      return json({ coin, rows });
-    }
     if (u.pathname === '/trades') {
       const coin = u.searchParams.get('coin') || '';
       if (!this.coins.includes(coin)) return json({ error: 'unknown coin', coins: this.coins }, 404);
@@ -601,7 +568,6 @@ export default {
     }
     if (u.pathname === '/coins') return json(splitCoins(env.COINS));
     if (u.pathname === '/trades') return fw('https://rec/trades' + u.search);
-    if (u.pathname === '/oi') return fw('https://rec/oi' + u.search);
     if (u.pathname === '/liveflow') return fw('https://rec/liveflow' + u.search, { headers: { 'x-user': user } });
     if (u.pathname.startsWith('/spicy/')) return fw('https://rec' + u.pathname + u.search);
     if (u.pathname === '/netflow' || u.pathname === '/netflow/state') return fw('https://rec' + u.pathname + u.search);
