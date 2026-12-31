@@ -451,6 +451,122 @@
           }
         }
       ]
+    },
+    {
+      "name": "MyTerminal errors",
+      "description": "The app's error lines (MtLog): by version, by platform, the most frequent",
+      "widgets": [
+        {
+          "title": "Errors per hour by version",
+          "layout": {
+            "column": 1,
+            "row": 1,
+            "width": 8,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.line"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT count(*) FROM MtLog FACET version TIMESERIES 1 hour SINCE 3 days ago"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Errors, last 24 h",
+          "layout": {
+            "column": 9,
+            "row": 1,
+            "width": 4,
+            "height": 3
+          },
+          "visualization": {
+            "id": "viz.billboard"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT count(*) AS 'errors' FROM MtLog SINCE 1 day ago COMPARE WITH 1 day ago"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Most frequent errors (24 h)",
+          "layout": {
+            "column": 1,
+            "row": 4,
+            "width": 8,
+            "height": 4
+          },
+          "visualization": {
+            "id": "viz.table"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT count(*), latest(version) AS 'last version', latest(platform) AS 'platform' FROM MtLog FACET message SINCE 1 day ago LIMIT 30"
+              }
+            ]
+          }
+        },
+        {
+          "title": "By platform / account (24 h)",
+          "layout": {
+            "column": 9,
+            "row": 4,
+            "width": 4,
+            "height": 4
+          },
+          "visualization": {
+            "id": "viz.pie"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT count(*) FROM MtLog FACET platform, acc SINCE 1 day ago"
+              }
+            ]
+          }
+        },
+        {
+          "title": "Latest errors",
+          "layout": {
+            "column": 1,
+            "row": 8,
+            "width": 12,
+            "height": 4
+          },
+          "visualization": {
+            "id": "viz.table"
+          },
+          "rawConfiguration": {
+            "nrqlQueries": [
+              {
+                "accountIds": [
+                  8614199
+                ],
+                "query": "SELECT version, platform, acc, sym, tf, message FROM MtLog SINCE 1 day ago LIMIT 100"
+              }
+            ]
+          }
+        }
+      ]
     }
   ]
 }
