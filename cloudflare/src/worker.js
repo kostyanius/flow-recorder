@@ -40,6 +40,9 @@ import { createNetflow, csvOfRows, NF_UNDS } from './netflow.js';
 import { verifyFirebase, looksJwt } from './fbauth.js';
 import { createUsage, FREE_READ } from './usage.js';
 import { createQw, qwAllowed } from './qw.js';
+// (2027-01-01) the QuantWheel subscription ended: no more polls (the rows already kept stay for the comparison);
+// true again only with a paid key
+const QW_ON = false;
 
 const HL_WS = 'https://api.hyperliquid.xyz/ws';
 const TICK_MS = 30e3, QUIET_MS = 90e3, MAX_SPAN = 48 * 3600e3, CHUNK_MAX = 600e3;   // (a chunk: the trades of half a minute; 10 min of slack)
@@ -214,7 +217,7 @@ export class Recorder extends DurableObject {
       if (!live || now - this.lastFlush >= TICK_MS - 1000) { this.flush(); this.lastFlush = now; }
       if (live && !this.sps.busy) this.ctx.waitUntil(this.spRound(now));
       // QuantWheel: every 30 s in the session, its finished minutes written once
-      if (usSession(now) && this.qw.S && now - this.qw.S.last >= 29e3) this.ctx.waitUntil(this.qw.round(this.unds, now).then(() => {
+      if (QW_ON && usSession(now) && this.qw.S && now - this.qw.S.last >= 29e3) this.ctx.waitUntil(this.qw.round(this.unds, now).then(() => {
         for (const [und, b] of this.qw.toWrite()) { this.sql.exec('INSERT OR REPLACE INTO qflow (und, t, cb, cs, pb, ps) VALUES (?, ?, ?, ?, ?, ?)', und, b.t, b.cb, b.cs, b.pb, b.ps); this.fsAdd('qw', und, b); }
       }).catch((e) => { this.err('quantwheel'); this.qw.S.err = e.message; }));
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
