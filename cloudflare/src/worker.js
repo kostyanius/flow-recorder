@@ -40,6 +40,7 @@ import { createNetflow, csvOfRows, NF_UNDS } from './netflow.js';
 import { verifyFirebase, looksJwt } from './fbauth.js';
 import { createUsage, FREE_READ } from './usage.js';
 import { createQw, qwAllowed } from './qw.js';
+import { flowTestDay } from './flowtest.js';
 // (2027-01-01) the QuantWheel subscription ended: no more polls (the rows already kept stay for the comparison);
 // true again only with a paid key
 const QW_ON = false;
@@ -232,6 +233,13 @@ export class Recorder extends DurableObject {
         for (let i = 1; i <= 120; i++) { const l = new Date(now + nyOffsetMs(now) - i * 86400e3); if (l.getUTCDay() >= 1 && l.getUTCDay() <= 5 && !have.has(l.toISOString().slice(0, 10))) list.push(l.toISOString().slice(0, 10)); }
         this.statsBack = have.size ? [] : list;
       }
+      // (2027-01-01) the flow signal test over the days already recorded: once (kv 'ftest1'), two days per alarm
+      if (this.ftBack == null) {
+        const done = [...this.sql.exec("SELECT v FROM kv WHERE k = 'ftest1'")].length > 0, list = [];
+        if (!done) { for (let i = 1; i <= 120; i++) { const l = new Date(now + nyOffsetMs(now) - i * 86400e3); if (l.getUTCDay() >= 1 && l.getUTCDay() <= 5) list.push(l.toISOString().slice(0, 10)); } this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES ('ftest1', '1')"); }
+        this.ftBack = list;
+      }
+      for (let k = 0; k < 2 && this.ftBack.length && (this.nrq || []).length < 600; k++) { const dd = this.ftBack.shift(); try { this.ftestRun(dd); } catch (e) { this.err('ftest'); } }
       for (let k = 0; k < 2 && this.statsBack.length; k++) { const dd = this.statsBack.shift(); try { this.statsRun(dd); } catch (e) { this.err('stats'); this.st.statsErr = e.message; } }
       if (now - this.lastPrune > 3600e3) { this.prune(now); this.pruneFlow(now); this.lastPrune = now; }
       // once a day: QuantWheel's minutes kept as long as the live flow (the oldest day goes, the last 120 days stay),
@@ -428,10 +436,21 @@ export class Recorder extends DurableObject {
           const [a, b] = pair.split('_');
           q.push({ eventType: 'FlowSourceAgree', day, und, pair: nm[a] + ' / ' + nm[b], m1Pct: v.m1.n ? Math.round(v.m1.same / v.m1.n * 1000) / 10 : null, m5Pct: v.m5.n ? Math.round(v.m5.same / v.m5.n * 1000) / 10 : null, minutes: v.m1.n });
         }
-        for (const [src, v] of Object.entries(st.pred)) q.push({ eventType: 'FlowSourcePred', day, und, src: nm[src], h15Pct: v.h15.n ? Math.round(v.h15.hit / v.h15.n * 1000) / 10 : null, h30Pct: v.h30.n ? Math.round(v.h30.hit / v.h30.n * 1000) / 10 : null, h30Bp: v.h30.bp, n: v.h30.n });
+        for (const [src, v] of Object.entries(st.pred)) q.push({ eventType: 'FlowSourcePred', day, und, src: nm[src], h15Pct: v.h15.n ? Math.round(v.h15.hit / v.h15.n * 1000) / 10 : null, h30Pct: v.h30.n ? Math.round(v.h30.hit / v.h30.n * 1000) / 10 : null, h30Bp: v.h30.n ? +(v.h30.bp / v.h30.n).toFixed(2) : null, n: v.h30.n });   // (2027-01-01) the mean per check (was the day's sum)
       }
     }
+    this.ftestRun(day);
     return out;
+  }
+
+  // (2027-01-01) the Alpaca flow signal test of one NY day (flowtest.js) -> New Relic FlowSignalTest events
+  ftestRun(day) {
+    const day0 = Math.floor(nyDayStart(Date.parse(day + 'T17:00:00Z')) / 1000), q = this.nrq || (this.nrq = []);
+    for (const und of NF_UNDS) {
+      const rows = [...this.sql.exec('SELECT t, spot, cb, cs, pb, ps, cv, pv FROM nflow WHERE und = ? AND t >= ? AND t < ?', und, day0, day0 + 86400)];
+      if (rows.length < 60) continue;
+      for (const x of flowTestDay(rows, day0)) if (q.length < 1000) q.push({ eventType: 'FlowSignalTest', day, und, variant: x.v, win: x.win, h: x.h, n: x.n, hit: x.hit, pct: Math.round(x.hit / x.n * 1000) / 10, bp: x.bp });
+    }
   }
 
   async fetch(req) {
