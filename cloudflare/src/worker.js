@@ -41,6 +41,7 @@ import { verifyFirebase, looksJwt } from './fbauth.js';
 import { createUsage, FREE_READ } from './usage.js';
 import { createQw, qwAllowed } from './qw.js';
 import { flowTestDay } from './flowtest.js';
+import { compareMinutes } from './reccheck.js';
 // (2027-01-01) the QuantWheel subscription ended: no more polls (the rows already kept stay for the comparison);
 // true again only with a paid key
 const QW_ON = false;
@@ -224,6 +225,8 @@ export class Recorder extends DurableObject {
       if (!this.ws || now - this.st.lastMsg > QUIET_MS) this.connect();
       else { try { this.ws.send('{"method":"ping"}'); } catch { this.connect(); } }
       if (now - this.lastNr >= 55e3) { this.lastNr = now; this.ctx.waitUntil(this.sendNr(now)); }
+      // (2027-01-02) once an hour: the last hour of every coin against Hyperliquid's 1-minute candles (RecorderCheck)
+      if (now - (this.lastCheck || 0) >= 3600e3) { this.lastCheck = now; this.ctx.waitUntil(this.recCheck(now).catch((e) => { this.err('check'); this.st.checkErr = e.message; })); }
       // the day's comparison of the flow sources once its session is over (16:45 NY, Mon-Fri)
       { const l = now + nyOffsetMs(now), d = new Date(l), m = d.getUTCHours() * 60 + d.getUTCMinutes(), day = d.toISOString().slice(0, 10);
         if (d.getUTCDay() >= 1 && d.getUTCDay() <= 5 && m >= 16 * 60 + 45 && this.statsDone !== day) { this.statsDone = day; try { this.statsRun(day); } catch (e) { this.err('stats'); this.st.statsErr = e.message; } } }
@@ -441,6 +444,23 @@ export class Recorder extends DurableObject {
     }
     this.ftestRun(day);
     return out;
+  }
+
+  // (2027-01-02) is the recording complete: the hour that ended 10 min ago, from memory (no rows read), against the
+  // venue's own candles; a coin whose memory starts later (a restart) is skipped this time
+  async recCheck(now) {
+    const end = Math.floor((now - 10 * 60e3) / 60000) * 60000, from = end - 3600e3, q = this.nrq || (this.nrq = []);
+    for (const coin of this.coins) {
+      if (!this.memFrom.has(coin) || this.memFrom.get(coin) > from) continue;
+      const trades = (this.mem.get(coin) || []).concat(this.buf.get(coin) || []);
+      const r = await fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'candleSnapshot', req: { coin, interval: '1m', startTime: from, endTime: end - 1 } }) });
+      if (!r.ok) { this.err('check'); continue; }
+      const candles = await r.json();
+      if (!Array.isArray(candles) || !candles.length) continue;
+      const c = compareMinutes(trades, candles, from, end);
+      if (c.minutes) q.push({ eventType: 'RecorderCheck', coin, from: Math.floor(from / 1000), ...c, worstAt: Math.floor(c.worstAt / 1000) });
+    }
   }
 
   // (2027-01-01) the Alpaca flow signal test of one NY day (flowtest.js) -> New Relic FlowSignalTest events
